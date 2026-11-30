@@ -6,19 +6,33 @@
 //! Direct2D painting, the DirectComposition strip and the IAT patch
 //! are stubbed.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{BOOL, COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
+use windows::Win32::Graphics::Direct3D11::{D3D11CreateDevice, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, ID3D11Device};
+use windows::Win32::Graphics::DirectComposition::{DCompositionCreateDevice, IDCompositionDevice};
 use windows::Win32::Graphics::Dwm::DwmGetColorizationColor;
-use windows::Win32::Graphics::Gdi::{ClientToScreen, CreateRoundRectRgn, GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTOPRIMARY};
+use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::Graphics::Gdi::{
+    ClientToScreen, CreatePen, CreateRoundRectRgn, CreateSolidBrush, DeleteObject, Ellipse, GetMonitorInfoW,
+    GetWindowDC, MonitorFromWindow, ReleaseDC, SelectObject, HDC, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
+    PS_SOLID,
+};
+use windows::Win32::System::Memory::VirtualProtect;
+use windows::Win32::System::ProcessStatus::{K32EnumProcessModules, K32GetModuleBaseNameW};
+use windows::Win32::System::SystemInformation::GetTickCount;
+use windows::Win32::System::Threading::GetCurrentProcess;
+use windows::core::Interface;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, GetClassNameW, GetPropW, GetWindowLongW, GetWindowRect, IsHungAppWindow,
+    DefWindowProcW, GetClassNameW, GetForegroundWindow, GetPropW, GetWindowLongW, GetWindowRect, IsHungAppWindow,
     IsWindowVisible, RegisterWindowMessageW, SetPropW, ShowWindow,
     GWL_EXSTYLE, GWL_STYLE, GW_OWNER, HTCAPTION, HTCLOSE, HTMAXBUTTON, HTMINBUTTON, MSG, SW_MAXIMIZE,
     SW_MINIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN,
-    WM_NCPAINT, WM_PAINT, WM_SHOWWINDOW, WS_CAPTION, WS_EX_TOOLWINDOW, WS_MAXIMIZE, WS_MAXIMIZEBOX, WS_THICKFRAME,
+    WM_NCPAINT, WM_PAINT, WM_SHOWWINDOW, WS_CAPTION, WS_EX_TOOLWINDOW, WS_MAXIMIZE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
+    WS_THICKFRAME,
 };
 use windows::core::PCWSTR;
 
@@ -200,31 +214,367 @@ unsafe extern "system" fn enum_corners(h: HWND, l: LPARAM) -> windows::Win32::Fo
     windows::Win32::Foundation::BOOL(1)
 }
 
+/// The original `PrintWindow` saved by `patch_iat` (as a raw
+/// address; `0` = not patched yet).
+static PRINT_WINDOW_ORIG: AtomicUsize = AtomicUsize::new(0);
+
+type PrintWindowFn = unsafe extern "system" fn(HWND, HDC, u32) -> BOOL;
+
+/// `PrintWindowNosso` — the IAT replacement (`macjanela.cpp`):
+/// calls the real `PrintWindow`, then draws the traffic lights into
+/// the captured image (the C++ `DesenhaNossasNaFoto` also paints the
+/// strip images; those need the unported `Info`, so only the lights
+/// are drawn here).
+unsafe extern "system" fn print_window_nosso(h: HWND, dc: HDC, flags: u32) -> BOOL {
+    let orig = PRINT_WINDOW_ORIG.load(Ordering::Relaxed);
+    let ok = if orig != 0 {
+        let f: PrintWindowFn = unsafe { std::mem::transmute(orig as *mut std::ffi::c_void) };
+        unsafe { f(h, dc, flags) }
+    } else {
+        BOOL(0)
+    };
+    if ok.as_bool() {
+        draw_lights_gdi(dc, h);
+    }
+    ok
+}
+
+fn read_u16(base: *const u8, off: usize) -> u16 {
+    unsafe { std::ptr::read_unaligned(base.add(off) as *const u16) }
+}
+
+fn read_u32(base: *const u8, off: usize) -> u32 {
+    unsafe { std::ptr::read_unaligned(base.add(off) as *const u32) }
+}
+
+fn read_u64(base: *const u8, off: usize) -> u64 {
+    unsafe { std::ptr::read_unaligned(base.add(off) as *const u64) }
+}
+
+/// `PatchIat(mod)` — patch the `PrintWindow` IAT entry in one
+/// module (`macjanela.cpp:PatchIat`): manual PE parsing, `user32.dll`
+/// import, `PrintWindow` by name, `VirtualProtect` +
+/// `InterlockedExchangePointer` to `print_window_nosso`.
+fn patch_iat_module(module: windows::Win32::Foundation::HMODULE) -> bool {
+    let base = module.0 as *const u8;
+    if base.is_null() || read_u16(base, 0) != 0x5A4D {
+        return false;
+    }
+    let lfanew = read_u32(base, 0x3C) as usize;
+    if lfanew > 0x100000 || read_u32(base, lfanew) != 0x00004550 {
+        return false;
+    }
+    let opt = lfanew + 24;
+    let magic = read_u16(base, opt);
+    let (is64, dir_off) = match magic {
+        0x20B => (true, opt + 112),
+        0x10B => (false, opt + 96),
+        _ => return false,
+    };
+    let imp_rva = read_u32(base, dir_off + 4) as usize;
+    if imp_rva == 0 {
+        return false;
+    }
+    let mut done = false;
+    let mut desc = imp_rva;
+    loop {
+        let (oft, name_rva, ft) = (
+            read_u32(base, desc) as usize,
+            read_u32(base, desc + 12) as usize,
+            read_u32(base, desc + 16) as usize,
+        );
+        if oft == 0 && name_rva == 0 && ft == 0 {
+            break;
+        }
+        desc += 20;
+        let name = unsafe {
+            let p = base.add(name_rva) as *const u8;
+            let mut n = Vec::new();
+            let mut i = 0;
+            while *p.add(i) != 0 && i < 64 {
+                n.push(*p.add(i));
+                i += 1;
+            }
+            String::from_utf8_lossy(&n).into_owned()
+        };
+        if !name.eq_ignore_ascii_case("user32.dll") {
+            continue;
+        }
+        let thunk_base = if oft != 0 { oft } else { ft };
+        let mut idx = 0usize;
+        loop {
+            let (entry, addr) = if is64 {
+                let e = read_u64(base, thunk_base + idx * 8);
+                (e, e)
+            } else {
+                let e = read_u32(base, thunk_base + idx * 4) as u64;
+                (e, e)
+            };
+            if addr == 0 {
+                break;
+            }
+            let ordinal_flag: u64 = if is64 { 0x8000_0000_0000_0000 } else { 0x8000_0000 };
+            if entry & ordinal_flag != 0 {
+                idx += 1;
+                continue;
+            }
+            let by_name = (entry & 0x7FFF_FFFF_FFFF_FFFF) as usize;
+            let fname = unsafe {
+                let p = base.add(by_name + 2) as *const u8;
+                let mut n = Vec::new();
+                let mut i = 0;
+                while *p.add(i) != 0 && i < 64 {
+                    n.push(*p.add(i));
+                    i += 1;
+                }
+                String::from_utf8_lossy(&n).into_owned()
+            };
+            if fname == "PrintWindow" {
+                let target = print_window_nosso as *const () as usize;
+                if is64 {
+                    let thunk = unsafe { base.add(ft + idx * 8) as *mut u64 };
+                    let cur = unsafe { std::ptr::read(thunk) };
+                    if cur == target as u64 {
+                        return true;
+                    }
+                    let mut old = windows::Win32::System::Memory::PAGE_PROTECTION_FLAGS(0);
+                    unsafe {
+                        if VirtualProtect(thunk as *mut std::ffi::c_void, 8, windows::Win32::System::Memory::PAGE_READWRITE, &mut old).is_err() {
+                            return false;
+                        }
+                        if PRINT_WINDOW_ORIG.load(Ordering::Relaxed) == 0 {
+                            PRINT_WINDOW_ORIG.store(cur as usize, Ordering::Relaxed);
+                        }
+                        // A single aligned 8-byte store is atomic on
+                        // x86-64; no other thread patches this thunk.
+                        std::ptr::write(thunk, target as u64);
+                        let mut old2 = windows::Win32::System::Memory::PAGE_PROTECTION_FLAGS(0);
+                        let _ = VirtualProtect(thunk as *mut std::ffi::c_void, 8, old, &mut old2);
+                    }
+                } else {
+                    let thunk = unsafe { base.add(ft + idx * 4) as *mut u32 };
+                    let cur = unsafe { std::ptr::read(thunk) };
+                    if cur == target as u32 {
+                        return true;
+                    }
+                    let mut old = windows::Win32::System::Memory::PAGE_PROTECTION_FLAGS(0);
+                    unsafe {
+                        if VirtualProtect(thunk as *mut std::ffi::c_void, 4, windows::Win32::System::Memory::PAGE_READWRITE, &mut old).is_err() {
+                            return false;
+                        }
+                        if PRINT_WINDOW_ORIG.load(Ordering::Relaxed) == 0 {
+                            PRINT_WINDOW_ORIG.store(cur as usize, Ordering::Relaxed);
+                        }
+                        std::ptr::write(thunk, target as u32);
+                        let mut old2 = windows::Win32::System::Memory::PAGE_PROTECTION_FLAGS(0);
+                        let _ = VirtualProtect(thunk as *mut std::ffi::c_void, 4, old, &mut old2);
+                    }
+                }
+                done = true;
+            }
+            idx += 1;
+        }
+    }
+    done
+}
+
 /// `macjanela::PatchIat()` — patch the `PrintWindow` IAT entry in
-/// `window-wobble_*` modules (stub: PE parsing + `VirtualProtect`).
+/// `window-wobble_*` modules (`macjanela.cpp:PatchWobble` +
+/// `PatchIat`): enumerates the process modules (at most once per
+/// 3 s), and patches each `window-wobble_*` module in place. The
+/// replacement draws the traffic lights into captured images.
 pub fn patch_iat() {
-    unimplemented!("Win32: macjanela::PatchIat (PE IAT)")
+    static AT: AtomicU64 = AtomicU64::new(0);
+    static FEITO: AtomicBool = AtomicBool::new(false);
+    if FEITO.load(Ordering::Relaxed) {
+        return;
+    }
+    let at = AT.load(Ordering::Relaxed);
+    let now = unsafe { GetTickCount() };
+    if at != 0 && now.wrapping_sub(at as u32) < 3000 {
+        return;
+    }
+    AT.store(now as u64, Ordering::Relaxed);
+    let mut mods = [windows::Win32::Foundation::HMODULE::default(); 512];
+    let mut need = 0u32;
+    let ok = unsafe {
+        K32EnumProcessModules(
+            GetCurrentProcess(),
+            mods.as_mut_ptr(),
+            (mods.len() * std::mem::size_of::<windows::Win32::Foundation::HMODULE>()) as u32,
+            &mut need,
+        )
+        .as_bool()
+    };
+    if !ok {
+        return;
+    }
+    let count = ((need as usize) / std::mem::size_of::<windows::Win32::Foundation::HMODULE>()).min(512);
+    for m in &mods[..count] {
+        let mut buf = [0u16; 260];
+        let n = unsafe { K32GetModuleBaseNameW(GetCurrentProcess(), *m, &mut buf) };
+        if n == 0 {
+            continue;
+        }
+        let name = from_wide(&buf[..n as usize]);
+        if name.len() >= 14 && name[..14].eq_ignore_ascii_case("window-wobble_") && patch_iat_module(*m) {
+            FEITO.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
-/// `macjanela::DcIniciar()` — start the DirectComposition title-bar
-/// strip (stub).
-pub fn dc_iniciar(_h: HWND) {
-    unimplemented!("DirectComposition: macjanela::DcIniciar")
+static DC_D3D: OnceLock<crate::Shared<Mutex<Option<ID3D11Device>>>> = OnceLock::new();
+static DC_DEV: OnceLock<crate::Shared<Mutex<Option<IDCompositionDevice>>>> = OnceLock::new();
+
+fn dc_d3d() -> &'static Mutex<Option<ID3D11Device>> {
+    DC_D3D.get_or_init(|| crate::Shared(Mutex::new(None)))
 }
 
-/// `macjanela::DcFaixa()` — draw the title-bar strip (stub).
+fn dc_dev() -> &'static Mutex<Option<IDCompositionDevice>> {
+    DC_DEV.get_or_init(|| crate::Shared(Mutex::new(None)))
+}
+
+/// `macjanela::DcIniciar()` — start the shared DirectComposition
+/// device (`macjanela.cpp:DcIniciar`): a D3D11 device (hardware,
+/// WARP fallback) with BGRA support, cast to `IDXGIDevice`, then a
+/// `DComposition` device. Initialised once; returns whether the
+/// composition device is available.
+pub fn dc_iniciar() -> bool {
+    {
+        let g = dc_dev().lock().unwrap();
+        if g.is_some() {
+            return true;
+        }
+    }
+    let mut dev: Option<ID3D11Device> = None;
+    let r = unsafe {
+        D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_HARDWARE,
+            windows::Win32::Foundation::HMODULE::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut dev),
+            None,
+            None,
+        )
+    };
+    if r.is_err() {
+        let r = unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_WARP,
+                windows::Win32::Foundation::HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut dev),
+                None,
+                None,
+            )
+        };
+        if r.is_err() {
+            return false;
+        }
+    }
+    let Some(dev) = dev else {
+        return false;
+    };
+    let Ok(dxgi) = dev.cast::<IDXGIDevice>() else {
+        return false;
+    };
+    let Ok(cdev) = (unsafe { DCompositionCreateDevice::<_, IDCompositionDevice>(&dxgi) }) else {
+        return false;
+    };
+    *dc_d3d().lock().unwrap() = Some(dev);
+    *dc_dev().lock().unwrap() = Some(cdev);
+    true
+}
+
+/// `macjanela::DcFaixa(h)` — draw the title-bar strip.
+///
+/// Not implemented as a real strip: the C++ `DcFaixa(Info*, bits,
+/// W, H)` needs the per-window `Info` (overlay window, DComp
+/// target/visual/surface, chunk/seta rects), which is not ported —
+/// the Rust `Info` does not exist yet and this signature carries
+/// neither the pixel data nor the overlay. The shared composition
+/// device is still initialised, so the call is a safe no-op.
 pub fn dc_faixa(_h: HWND) {
-    unimplemented!("DirectComposition: macjanela::DcFaixa")
+    let _ = dc_iniciar();
 }
 
-/// `macjanela::DcSoltar()` — release the title-bar strip (stub).
-pub fn dc_soltar(_h: HWND) {
-    unimplemented!("DirectComposition: macjanela::DcSoltar")
+/// `macjanela::DcSoltar(h)` — release the title-bar strip.
+///
+/// No-op: there is no per-window DComp target/visual/surface to
+/// release (see `dc_faixa` — the `Info` state is not ported).
+pub fn dc_soltar(_h: HWND) {}
+
+/// `macjanela::Minis(h)` — the DWM thumbnails.
+///
+/// No-op: the C++ `Minis(Info*)` registers/unregisters the chunk
+/// (`thGrupo`) and arrow (`thSeta`) thumbnails from the per-window
+/// `Info` rects, which are not ported (see `dc_faixa`).
+pub fn minis(_h: HWND) {}
+
+/// `LightsLayout` (`macjanela.cpp:406-413`) for a plain captioned
+/// window: `(lx0, pitch, radius)` in DIP. The `WinAppInset` of 4 DIP
+/// applies (not custom/tool/own/unified/leopard).
+fn lights_layout() -> (f32, f32, f32) {
+    let lx0 = if tema_tahoe() { 16.0 } else { 19.0 } + 4.0;
+    (lx0, 23.0, 7.0)
 }
 
-/// `macjanela::Minis()` — the DWM thumbnails (stub).
-pub fn minis(_h: HWND) {
-    unimplemented!("DWM: macjanela::Minis")
+fn caption_h_px(h: HWND) -> i32 {
+    let mut wr = RECT::default();
+    let mut pt = POINT { x: 0, y: 0 };
+    unsafe {
+        if GetWindowRect(h, &mut wr).is_err() {
+            return 28;
+        }
+        let _ = ClientToScreen(h, &mut pt);
+    }
+    (pt.y - wr.top).max(18)
+}
+
+/// Draw the three traffic lights into `dc` (GDI), at the
+/// `LightsLayout` positions (`macjanela.cpp:Paint`, lights loop).
+/// Colours: close `(1.0, 0.373, 0.341)`, min `(0.996, 0.737,
+/// 0.18)`, max `(0.157, 0.784, 0.251)`; inactive windows get a
+/// translucent grey (GDI has no alpha, so a flat grey
+/// approximation). The `semaforo::Gloss` highlight is skipped —
+/// the gel bitmap renderer is not ported.
+fn draw_lights_gdi(dc: HDC, h: HWND) {
+    let sc = unsafe { GetDpiForWindow(h) as f32 / 96.0 };
+    let cap = caption_h_px(h) as f32;
+    let (lx0, pitch, lr) = lights_layout();
+    let style = unsafe { GetWindowLongW(h, GWL_STYLE) };
+    let can = [
+        true,
+        (style & WS_MINIMIZEBOX.0 as i32) != 0,
+        (style & WS_MAXIMIZEBOX.0 as i32) != 0,
+    ];
+    let active = unsafe { GetForegroundWindow() == h };
+    let lit_colors: [u32; 3] = [0x0057_5FFF, 0x002E_BCFE, 0x0040_C828];
+    let unlit: u32 = if dark() { 0x004F_4F4F } else { 0x00C9_C9C9 };
+    let ring: u32 = if dark() { 0x002E_2E2E } else { 0x00D8_D8D8 };
+    let cy = (cap / 2.0).round() as i32;
+    for k in 0..3 {
+        let cx = ((lx0 + k as f32 * pitch) * sc).round() as i32;
+        let r = (lr * sc).round().max(1.0) as i32;
+        let fill = if active && can[k] { lit_colors[k] } else { unlit };
+        unsafe {
+            let br = CreateSolidBrush(COLORREF(fill));
+            let pen = CreatePen(PS_SOLID, 1, COLORREF(ring));
+            let old_br = SelectObject(dc, HGDIOBJ(br.0));
+            let old_pen = SelectObject(dc, HGDIOBJ(pen.0));
+            let _ = Ellipse(dc, cx - r, cy - r, cx + r, cy + r);
+            let _ = SelectObject(dc, old_br);
+            let _ = SelectObject(dc, old_pen);
+            let _ = DeleteObject(HGDIOBJ(br.0));
+            let _ = DeleteObject(HGDIOBJ(pen.0));
+        }
+    }
 }
 
 /// `macjanela::RoundRgn(w, h, radius)` — a rounded-rect region
@@ -234,10 +584,24 @@ pub fn round_rgn(w: i32, h: i32, radius: f32) -> windows::Win32::Graphics::Gdi::
     unsafe { CreateRoundRectRgn(0, 0, w, h, r, r) }
 }
 
-/// `macjanela::Paint(h)` — paint the title-bar overlay (stub:
-/// Direct2D).
-pub fn paint(_h: HWND) {
-    unimplemented!("Direct2D: macjanela::Paint")
+/// `macjanela::Paint(h)` — paint the title-bar overlay.
+///
+/// The C++ `Paint(Info*)` renders the whole overlay (caption
+/// fill, strip images, title text) with Direct2D into a layered
+/// overlay window — that needs the unported `Info` (overlay,
+/// custom colours, chunk/seta images). What is real here is the
+/// part the subclassed window itself shows: the three traffic
+/// lights, drawn with GDI into the window DC at the
+/// `LightsLayout` positions (see `draw_lights_gdi`).
+pub fn paint(h: HWND) {
+    let dc = unsafe { GetWindowDC(h) };
+    if dc.is_invalid() {
+        return;
+    }
+    draw_lights_gdi(dc, h);
+    unsafe {
+        let _ = ReleaseDC(h, dc);
+    }
 }
 
 /// `macjanela::UpdateCorners(h)` — position the corner overlay

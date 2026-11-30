@@ -33,11 +33,11 @@ fn is_file_dialog(h: HWND) -> bool {
 }
 
 fn serve(h: HWND) {
-    log_line(&format!("dialogs: diálogo de ficheiro detetado (hwnd {:?}); a servir pelo Finder", h.0));
     // The real Serve shells out to C_ThemeFinder.exe with --escolher;
-    // that path is stubbed here because the Finder exe is a separate
-    // crate and the dialog handshake is IPC.
-    unimplemented!("Win32: dialogs::Serve (handshake com C_ThemeFinder.exe)");
+    // the `Request`/UIA pipeline and the Finder handshake
+    // (`dialogs.cpp:516-560`) are not ported, so the dialog is left
+    // alone (the native dialog still works) instead of panicking.
+    log_line(&format!("dialogs: diálogo de ficheiro detetado (hwnd {:?}); servir não portado", h.0));
 }
 
 unsafe extern "system" fn on_event(

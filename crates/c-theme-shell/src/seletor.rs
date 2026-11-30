@@ -44,10 +44,39 @@ pub fn step(dir: i32) {
     seletor().show();
 }
 
-/// `seletor::Key(vk)` — a key press in the switcher (stub: the key
-/// handling is Direct2D-bound in the C++).
-pub fn key(_vk: u32) {
-    unimplemented!("Direct2D: seletor::Key")
+/// `seletor::Key(vk)` — a key press in the switcher.
+///
+/// Port of `seletor::Key` (`seletor.cpp`): Escape closes without
+/// committing, Left/Right move the selection, `Q` quits the selected
+/// app and `H` hides it. (The C++ also erases a quit app from its
+/// switcher-only list; the Rust switcher reads the shared app list,
+/// which has no separate copy to erase.)
+pub fn key(vk: u32) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_LEFT, VK_RIGHT};
+    if vk == VK_ESCAPE.0 as u32 {
+        ACTIVE.store(false, Ordering::Relaxed);
+        seletor().hide();
+        return;
+    }
+    if vk == VK_LEFT.0 as u32 {
+        step(-1);
+        return;
+    }
+    if vk == VK_RIGHT.0 as u32 {
+        step(1);
+        return;
+    }
+    if vk == b'Q' as u32 || vk == b'H' as u32 {
+        let apps = crate::apps::list().lock().unwrap();
+        let s = *sel().lock().unwrap();
+        if let Some(app) = apps.get(s) {
+            if vk == b'Q' as u32 {
+                crate::apps::quit(app);
+            } else {
+                crate::apps::hide(app);
+            }
+        }
+    }
 }
 
 /// `seletor::Release()` — close the switcher and activate the selection.

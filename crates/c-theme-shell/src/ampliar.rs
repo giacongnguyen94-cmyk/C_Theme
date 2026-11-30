@@ -107,16 +107,20 @@ pub fn start(h: HWND, from: RECT, to: RECT, _flags: i32, _bar: u32) -> bool {
     }
 }
 
-/// `ampliar::SecondPhoto(h)` — take the second frame of the animation
-/// (stub: the scale animation is DirectComposition).
-pub fn second_photo(_h: HWND) {
-    unimplemented!("DirectComposition: ampliar::SecondPhoto")
-}
+/// `ampliar::SecondPhoto(h)` — take the second frame of the animation.
+///
+/// No-op with an explanation: the Rust `start()` shows the overlay
+/// immediately and the DWM thumbnail is live, so there is no second
+/// frame to capture — the C++ version operates on the unported
+/// `g_anims` list.
+pub fn second_photo(_h: HWND) {}
 
-/// `ampliar::Shown(h)` — the zoomed window is now shown (stub).
-pub fn shown(_h: HWND) {
-    unimplemented!("DirectComposition: ampliar::Shown")
-}
+/// `ampliar::Shown(h)` — the zoomed window is now shown.
+///
+/// No-op with an explanation: the Rust `start()` shows the overlay
+/// immediately, so there is no pending show to trigger — the C++
+/// version completes an entry in the unported `g_anims` list.
+pub fn shown(_h: HWND) {}
 
 /// `ampliar::Fechar(h, bar)` — close the zoom overlay for `h`.
 pub fn fechar(h: HWND, _bar: LPARAM) -> bool {

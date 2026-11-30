@@ -5,4 +5,8 @@ edition = "2021"
 description = "C_Theme Titulos (Title Bars) — Win32/Direct2D app ported to Rust"
 
 [dependencies]
-windows = { workspace = true }
+windows = { workspace = true, features = [
+  "Win32_Security",
+  "Win32_System_Threading",
+  "Win32_UI_Accessibility",
+] }

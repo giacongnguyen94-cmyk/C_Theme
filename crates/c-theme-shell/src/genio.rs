@@ -70,6 +70,7 @@ pub fn restore(h: HWND, from_slot: RECT) -> bool {
     }
     busy_list().lock().unwrap().retain(|w| *w != h);
     phase_list().lock().unwrap().retain(|(w, _)| *w != h);
+    crate::apps::clear_oculta_genio();
     true
 }
 

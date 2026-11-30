@@ -5,4 +5,8 @@ edition = "2021"
 description = "C_Theme Contatos (Contacts) — Win32/Direct2D app ported to Rust"
 
 [dependencies]
-windows = { workspace = true }
+windows = { workspace = true, features = [
+    "Foundation_Numerics",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_Dxgi_Common",
+] }

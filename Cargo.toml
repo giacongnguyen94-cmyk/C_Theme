@@ -28,6 +28,7 @@ members = [
     "crates/c-theme-janelas",
     "crates/c-theme-dialogo",
     "crates/c-theme-gancho",
+    "crates/c-theme-tools",
 ]
 
 # `windows` 0.58, verified by `cargo check --target
@@ -35,8 +36,22 @@ members = [
 # Features pedidas por c-theme-comum: Win32_Graphics_Gdi (sombra/DIB),
 # Win32_UI_HiDpi (GetDpiForWindow), Win32_System_SystemInformation
 # (GetTickCount, usado por anim::Tick).
+# Features pedidas por c-theme-tools: Win32_UI_Shell (SHGetFileInfoW,
+# IFileDialog), Win32_UI_Shell_Common (COMDLG_FILTERSPEC),
+# Win32_System_Com (CoCreateInstance, IStream), Win32_System_Ole
+# (OleInitialize), Win32_System_WindowsProgramming (MulDiv,
+# QueryThreadCycleTime), Win32_System_Kernel (CONTEXT),
+# Win32_System_Diagnostics_Debug (DbgHelp Sym*/StackWalk64),
+# Win32_System_Diagnostics_ToolHelp (CreateToolhelp32Snapshot),
+# Win32_System_Threading (OpenProcess/OpenThread), Win32_Storage_FileSystem
+# (FindFirstFileW, MoveFileW), Win32_UI_Input_KeyboardAndMouse
+# (TrackMouseEvent, GetKeyState), Win32_UI_Controls (EM_SETSEL),
+# Win32_Graphics_Direct2D + Win32_Graphics_Direct2D_Common (D2D1 SVG),
+# Win32_Graphics_Dxgi + Win32_Graphics_Dxgi_Common (DXGI_FORMAT),
+# Win32_Graphics_Imaging (WIC), Win32_System_Com_StructuredStorage
+# (IPropertyBag2), Win32_System_DataExchange (COPYDATASTRUCT).
 [workspace.dependencies]
-windows = { version = "0.58", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Direct2D", "Win32_Graphics_DirectWrite", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_UI_HiDpi", "Win32_System_Performance", "Win32_System_SystemInformation", "Win32_System_LibraryLoader"] }
+windows = { version = "0.58", features = ["Foundation_Numerics", "Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Direct2D", "Win32_Graphics_Direct2D_Common", "Win32_Graphics_DirectWrite", "Win32_Graphics_Dwm", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_Graphics_Imaging", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Controls", "Win32_System_Performance", "Win32_System_SystemInformation", "Win32_System_LibraryLoader", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Ole", "Win32_System_WindowsProgramming", "Win32_System_Kernel", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading", "Win32_System_DataExchange", "Win32_Storage_FileSystem"] }
 # `windows-core` 0.58: direct dependency for crates using `#[implement]` — the
 # macro expands to `::windows_core::...` paths, which only resolve when the
 # crate is a direct dependency. Same version as the `windows` crate above.

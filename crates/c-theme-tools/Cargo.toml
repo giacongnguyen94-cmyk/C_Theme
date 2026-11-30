@@ -1,0 +1,29 @@
+[package]
+name = "c-theme-tools"
+version = "0.1.0"
+edition = "2021"
+description = "C_Theme test tools (bandeja, dialogo, menu, perfil, svg2png) — Win32 tools ported to Rust"
+
+[dependencies]
+windows = { workspace = true }
+windows-core = { workspace = true }
+
+[[bin]]
+name = "c-theme-bandeja-teste"
+path = "src/bin/c-theme-bandeja-teste.rs"
+
+[[bin]]
+name = "c-theme-dialogo-teste"
+path = "src/bin/c-theme-dialogo-teste.rs"
+
+[[bin]]
+name = "c-theme-menu-teste"
+path = "src/bin/c-theme-menu-teste.rs"
+
+[[bin]]
+name = "c-theme-perfil"
+path = "src/bin/c-theme-perfil.rs"
+
+[[bin]]
+name = "c-theme-svg2png"
+path = "src/bin/c-theme-svg2png.rs"

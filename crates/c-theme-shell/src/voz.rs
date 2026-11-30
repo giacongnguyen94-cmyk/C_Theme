@@ -19,10 +19,14 @@ pub enum Tipo {
 }
 
 /// `voz::Ouvir(onResult)` — start listening; `onResult` receives the
-/// partial/final text (stub: WinRT `SpeechRecognizer`).
-pub fn ouvir(_on_result: Box<dyn Fn(Tipo, &str) + Send>) {
-    log_line("voz: reconhecimento de voz não implementado nesta passagem");
-    unimplemented!("WinRT: voz::Ouvir")
+/// partial/final text.
+///
+/// The WinRT `SpeechRecognizer` path (`voz.cpp`) is not ported, so
+/// this reports the error to the callback once instead of panicking:
+/// the caller learns recognition is unavailable in this build.
+pub fn ouvir(on_result: Box<dyn Fn(Tipo, &str) + Send>) {
+    log_line("voz: reconhecimento de voz não disponível nesta build");
+    on_result(Tipo::Erro, "reconhecimento de voz não disponível nesta build");
 }
 
 /// `voz::Parar()` — stop listening (stub).

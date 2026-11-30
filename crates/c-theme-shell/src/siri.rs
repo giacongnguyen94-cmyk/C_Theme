@@ -10,15 +10,21 @@ pub fn pronta() -> bool {
     false
 }
 
-/// `siri::Perguntar(texto)` — ask the assistant (stub: WinRT speech).
-pub fn perguntar(_texto: &str) {
-    log_line("siri: assistente de voz não implementado nesta passagem");
-    unimplemented!("WinRT: siri::Perguntar")
+/// `siri::Perguntar(texto)` — ask the assistant.
+///
+/// The 809-line assistant panel and its AI backend (`comum/siri.h`)
+/// are not ported, so this logs and returns: panicking here would
+/// break the caller for a feature that cannot run yet.
+pub fn perguntar(texto: &str) {
+    log_line(&format!("siri: pergunta ignorada (assistente não portado): {texto}"));
 }
 
-/// `siri::Abrir()` — open the assistant panel (stub).
+/// `siri::Abrir()` — open the assistant panel.
+///
+/// Not ported (see `perguntar`): logs and returns instead of
+/// panicking.
 pub fn abrir() {
-    unimplemented!("WinRT: siri::Abrir")
+    log_line("siri: painel do assistente não portado");
 }
 
 /// `siri::Aberta()` — whether the assistant panel is open.

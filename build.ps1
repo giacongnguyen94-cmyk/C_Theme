@@ -18,8 +18,11 @@
 #   janelas = c-theme-janelas + c-theme-gancho + c-theme-titulos
 #             (build.cmd builds the window DLLs, the hook DLLs and the
 #              title bars for this target)
-#   bandeja = src/tools/bandeja_teste.cpp — has no Rust crate yet, so this
-#             target fails with a clear message instead of building nothing.
+#   bandeja = c-theme-tools — the five src/tools test tools ported to
+#             Rust (bandeja-teste, dialogo-teste, menu-teste, perfil,
+#             svg2png). The context menu behind menu-teste
+#             (src/menu/context_menu.cpp) is still a stub; see
+#             crates/c-theme-tools/src/ctxmenu.rs.
 
 param(
     [ValidateSet("all", "shell", "finder", "ajustes", "monitor", "terminal",
@@ -108,12 +111,5 @@ switch ($Target) {
     "setup"       { Invoke-Cargo -Packages @("c-theme-setup") }
     "titulos"     { Invoke-Cargo -Packages @("c-theme-titulos") }
     "dialogo"     { Invoke-Cargo -Packages @("c-theme-dialogo") }
-    "bandeja" {
-        Write-Error @"
-ERRO: o alvo 'bandeja' ainda nao foi portado para Rust. / ERROR: target 'bandeja' has not been ported to Rust yet.
-Original: src/tools/bandeja_teste.cpp — nao existe crate Rust correspondente.
-There is no corresponding Rust crate yet (see COVERAGE.md).
-"@
-        exit 1
-    }
+    "bandeja"   { Invoke-Cargo -Packages @("c-theme-tools") }
 }

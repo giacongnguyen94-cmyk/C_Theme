@@ -8,8 +8,8 @@
 //! `Move`, `ForgetRecent`, `OpenAtLogin` / `SetOpenAtLogin` (Run key),
 //! `ShowInFinder`, `IsAppWindow`, `IsShellWindow`, `LoneOwned`,
 //! `PackIconByName`, `CustomIconDir`, `CustomIcon`, `HasCustomIcon`,
-//! `NomeVisivel`, `Renomear`, `RestoreIcon`, `ReloadIcons`.
-//! Stubbed: `OcultaComGenio` (genie effect state), `ChooseIcon` (file picker).
+//! `NomeVisivel`, `Renomear`, `RestoreIcon`, `ReloadIcons`,
+//! `OcultaComGenio` / `ClearOcultaGenio`, `ChooseIcon` (file picker).
 
 use crate::{from_wide, wide};
 use std::sync::{Mutex, OnceLock};
@@ -343,12 +343,30 @@ pub fn activate(a: &App) {
 }
 
 /// `apps::Hide(a)` — minimise the app's windows.
+///
+/// The C++ also records `g_ocultaGenio`: the topmost window among the
+/// hidden ones (`a.wins` is in z-order, topmost first), which
+/// `OcultaComGenio` and `genio::Restore` use.
 pub fn hide(a: &App) {
+    if let Some(top) = a.wins.first() {
+        *oculta_genio().lock().unwrap() = Some(top.hwnd);
+    }
     for w in &a.wins {
         unsafe {
             let _ = ShowWindow(w.hwnd, SW_MINIMIZE);
         }
     }
+}
+
+fn oculta_genio() -> &'static Mutex<Option<HWND>> {
+    static OCULTA_GENIO: OnceLock<crate::Shared<Mutex<Option<HWND>>>> = OnceLock::new();
+    OCULTA_GENIO.get_or_init(|| crate::Shared(Mutex::new(None)))
+}
+
+/// `apps::ClearOcultaGenio()` — clear the genie-hidden window
+/// (called by `genio::Restore` once the window is back).
+pub fn clear_oculta_genio() {
+    *oculta_genio().lock().unwrap() = None;
 }
 
 /// `apps::IsHidden(h)` — true when the window is hidden/minimised by the shell.
@@ -357,9 +375,11 @@ pub fn is_hidden(h: HWND) -> bool {
 }
 
 /// `apps::OcultaComGenio(h)` — true when the window is hidden by the genie effect.
-/// Stub: genie state lives in `genio`.
-pub fn oculta_com_genio(_h: HWND) -> bool {
-    unimplemented!("Direct2D: apps::OcultaComGenio (genie effect state)")
+///
+/// Port of `OcultaComGenio` (`apps.cpp`): true when `h` is the window
+/// `Hide` recorded as the genie-hidden one.
+pub fn oculta_com_genio(h: HWND) -> bool {
+    *oculta_genio().lock().unwrap() == Some(h)
 }
 
 /// `apps::Quit(a)` — close the app's windows.
@@ -589,9 +609,49 @@ pub fn renomear(name: &str, exe: &str) {
 }
 
 /// `apps::ChooseIcon(name, exe)` — pick a custom icon.
-/// Stub: the file picker dialog is not wired in this pass.
-pub fn choose_icon(_name: &str, _exe: &str) {
-    unimplemented!("Win32: apps::ChooseIcon (file picker dialog)")
+///
+/// Port of `ChooseIcon` (`apps.cpp`): an `IFileOpenDialog` filtered to
+/// PNG/ICO; the chosen file is copied into `CustomIconDir()` under the
+/// app's clean name and the icons are reloaded.
+pub fn choose_icon(name: &str, exe: &str) {
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+    use windows::Win32::UI::Shell::{IFileOpenDialog, SIGDN_FILESYSPATH};
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    use windows::core::GUID;
+    // `CLSID_FileOpenDialog` is not in the `windows` 0.58 metadata;
+    // the value is from the Windows SDK (`ShObjIdl_core.idl`):
+    // {DC1C5A9C-E88A-4DDE-A5A1-60F82A20AEF7}.
+    let clsid = GUID::from_values(0xDC1C5A9C, 0xE88A, 0x4DDE, [0xA5, 0xA1, 0x60, 0xF8, 0x2A, 0x20, 0xAE, 0xF7]);
+    let dlg: IFileOpenDialog = match unsafe { CoCreateInstance(&clsid, None, CLSCTX_INPROC_SERVER) } {
+        Ok(d) => d,
+        Err(_) => return,
+    };
+    let spec_name = wide("Imagens");
+    let spec_ext = wide("*.png;*.ico");
+    let spec = COMDLG_FILTERSPEC {
+        pszName: PCWSTR::from_raw(spec_name.as_ptr()),
+        pszSpec: PCWSTR::from_raw(spec_ext.as_ptr()),
+    };
+    unsafe {
+        let _ = dlg.SetFileTypes(&[spec]);
+        if dlg.Show(None).is_err() {
+            return;
+        }
+        let Ok(item) = dlg.GetResult() else { return };
+        let Ok(pw) = item.GetDisplayName(SIGDN_FILESYSPATH) else { return };
+        let src = crate::pwstr_to_string(pw);
+        let ext = if src.to_lowercase().ends_with(".ico") { "ico" } else { "png" };
+        let clean: String = name
+            .chars()
+            .filter(|c| !matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+            .collect();
+        let _ = std::fs::create_dir_all(custom_icon_dir());
+        let dst = format!("{}\\{clean}.{ext}", custom_icon_dir());
+        if std::fs::copy(&src, &dst).is_ok() {
+            let _ = exe;
+            reload_icons();
+        }
+    }
 }
 
 /// `apps::RestoreIcon(name, exe)` — delete the custom icon and reload.

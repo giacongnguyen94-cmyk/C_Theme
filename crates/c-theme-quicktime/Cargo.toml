@@ -2,7 +2,19 @@
 name = "c-theme-quicktime"
 version = "0.1.0"
 edition = "2021"
-description = "C_Theme QuickTime — Win32/Direct2D app ported to Rust"
+description = "C_Theme QuickTime Player — Win32/Direct2D app ported to Rust"
 
 [dependencies]
-windows = { workspace = true }
+windows = { workspace = true, features = [
+  "Foundation_Numerics",
+  "Win32_Graphics_Direct2D_Common",
+  "Win32_Graphics_Dxgi_Common",
+  "Win32_Graphics_Gdi",
+  "Win32_Media_Multimedia",
+  "Win32_System_Com",
+  "Win32_System_LibraryLoader",
+  "Win32_System_SystemInformation",
+  "Win32_UI_HiDpi",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_Shell",
+] }

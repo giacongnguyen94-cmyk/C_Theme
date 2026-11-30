@@ -8,16 +8,20 @@ use crate::Panel;
 use crate::{from_wide, log_line, wide};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
-use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO, MONITOR_DEFAULTTOPRIMARY};
+use windows::Win32::Storage::FileSystem::{GetFileAttributesW, INVALID_FILE_ATTRIBUTES};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Registry::{RegEnumValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, REG_VALUE_TYPE};
-use windows::Win32::UI::Shell::ShellExecuteExW;
+use windows::Win32::UI::Shell::{ShellExecuteExW, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, FindWindowW, GetClassNameW, GetWindowRect, SendMessageW, SetWindowPos, ShowWindow, SW_HIDE,
-    SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_ACTION,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    AllowSetForegroundWindow, EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetWindow, GetWindowLongW,
+    GetWindowRect, GetWindowTextLengthW, IsIconic, IsWindow, IsWindowVisible, SendMessageW, SetWindowPos,
+    ShowWindow, ShowWindowAsync, ASFW_ANY, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, HICON, SW_HIDE, SW_MINIMIZE, SW_RESTORE,
+    SW_SHOW, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_ACTION,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_MINIMIZEBOX,
 };
-use windows::core::PCWSTR;
+use windows::core::{PCSTR, PCWSTR};
 
 static MESA: OnceLock<Panel> = OnceLock::new();
 static MSG_WND: OnceLock<crate::Shared<Mutex<HWND>>> = OnceLock::new();
@@ -269,10 +273,114 @@ pub fn icon_at(screen: POINT) -> bool {
     res.0 != -1
 }
 
-/// `mesa::WinKey(vk)` — a Win+key shortcut (stub: the key map lives in
-/// the C++ hook; the mapping was not in the header).
-pub fn win_key(_vk: u32) {
-    unimplemented!("Win32: mesa::WinKey")
+static SHOWN: OnceLock<crate::Shared<Mutex<Vec<HWND>>>> = OnceLock::new();
+
+fn shown_list() -> &'static Mutex<Vec<HWND>> {
+    SHOWN.get_or_init(|| crate::Shared(Mutex::new(Vec::new())))
+}
+
+unsafe extern "system" fn show_desktop_enum(h: HWND, _l: LPARAM) -> BOOL {
+    unsafe {
+        if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() || crate::apps::is_shell_window(h) {
+            return BOOL(1);
+        }
+        let ex = GetWindowLongW(h, GWL_EXSTYLE);
+        if (ex as u32 & WS_EX_TOOLWINDOW.0) != 0 && (ex as u32 & WS_EX_APPWINDOW.0) == 0 {
+            return BOOL(1);
+        }
+        if GetWindow(h, GW_OWNER).unwrap_or_default() != HWND::default() && (ex as u32 & WS_EX_APPWINDOW.0) == 0 {
+            return BOOL(1);
+        }
+        if (GetWindowLongW(h, GWL_STYLE) as u32 & WS_MINIMIZEBOX.0) == 0 || GetWindowTextLengthW(h) == 0 {
+            return BOOL(1);
+        }
+        let mut buf = [0u16; 64];
+        let n = GetClassNameW(h, &mut buf);
+        let cls = crate::from_wide(&buf[..n.max(0) as usize]);
+        if is_desk_class(&cls) || cls == "Shell_TrayWnd" {
+            return BOOL(1);
+        }
+        shown_list().lock().unwrap().push(h);
+        crate::genio::pause(1200);
+        let _ = ShowWindowAsync(h, SW_MINIMIZE);
+    }
+    BOOL(1)
+}
+
+/// `ShowDesktopToggle()` — minimise all windows, or restore the
+/// ones minimised by the previous call (`mesa.cpp:1753-1772`).
+fn show_desktop_toggle() {
+    let mut list = shown_list().lock().unwrap();
+    let any_hidden = list.iter().any(|&h| unsafe { IsWindow(h).as_bool() && IsIconic(h).as_bool() });
+    if !any_hidden {
+        list.clear();
+    }
+    if !list.is_empty() {
+        for &h in list.iter().rev() {
+            unsafe {
+                if IsWindow(h).as_bool() && IsIconic(h).as_bool() {
+                    let _ = ShowWindowAsync(h, SW_RESTORE);
+                }
+            }
+        }
+        list.clear();
+        return;
+    }
+    drop(list);
+    unsafe {
+        let _ = EnumWindows(Some(show_desktop_enum), LPARAM(0));
+    }
+}
+
+/// `mesa::WinKey(vk)` — a Win+key shortcut.
+///
+/// Port of `WinKey` (`mesa.cpp:1962-1983`): `E` opens the Finder
+/// (or `explorer.exe` when the Finder is not the default and the
+/// shell is not standalone), `R` opens the Run dialog via
+/// `RunFileDlg` (shell32 ordinal 61), `D` toggles show-desktop,
+/// `S` opens the screen-clipping URI.
+pub fn win_key(vk: u32) {
+    if vk == b'E' as u32 {
+        let dir = crate::shell::DIR.get().cloned().unwrap_or_default();
+        let finder = format!("{dir}\\{}", crate::shell::nomes::EXE_FINDER);
+        let usa_finder = crate::shell::setting("finder_padrao", "1") == "1"
+            && unsafe { GetFileAttributesW(PCWSTR::from_raw(crate::wide(&finder).as_ptr())) } != INVALID_FILE_ATTRIBUTES;
+        if !usa_finder && !standalone() {
+            crate::shell::abrir("open", "explorer.exe", None, None, SW_SHOWNORMAL.0);
+            return;
+        }
+        unsafe {
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+        }
+        crate::shell::abrir("open", &finder, None, None, SW_SHOWNORMAL.0);
+    } else if vk == b'R' as u32 {
+        type RunFileDlgFn = unsafe extern "system" fn(HWND, HICON, PCWSTR, PCWSTR, PCWSTR, u32);
+        unsafe {
+            if let Ok(shell32) = GetModuleHandleW(PCWSTR::from_raw(crate::wide("shell32.dll").as_ptr())) {
+                if let Some(f) = GetProcAddress(shell32, PCSTR(61 as *const u8)) {
+                    let f: RunFileDlgFn = std::mem::transmute(f);
+                    let owner = mesa().hwnd().unwrap_or_default();
+                    f(owner, HICON::default(), PCWSTR::null(), PCWSTR::null(), PCWSTR::null(), 0);
+                }
+            }
+        }
+    } else if vk == b'D' as u32 {
+        show_desktop_toggle();
+    } else if vk == b'S' as u32 {
+        unsafe {
+            let r = ShellExecuteW(
+                HWND::default(),
+                PCWSTR::from_raw(crate::wide("open").as_ptr()),
+                PCWSTR::from_raw(crate::wide("ms-screenclip:").as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            );
+            if (r.0 as isize) <= 32 {
+                crate::log_line(&format!("mesa: recorte de tela não abriu ({})", r.0 as isize));
+            }
+        }
+    }
 }
 
 /// `mesa::Watchdog(cmdLine)` — the `--vigia` watchdog: returns true

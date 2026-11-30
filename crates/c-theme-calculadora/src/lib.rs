@@ -13,7 +13,7 @@
 //!   `CharKey`, `Paste`, configurações `calculadora.txt`).
 //!
 //! A UI Win32/Direct2D vive em [`ui`] (`src/ui_windows.rs`, só no Windows);
-//! fora do Windows, `ui::run()` é um stub `unimplemented!()` — a janela
+//! fora do Windows, `ui::run()` só escreve um erro e volta — a janela
 //! Win32 genuinamente não existe noutros sistemas.
 
 pub mod calculadora;

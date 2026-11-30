@@ -6,9 +6,9 @@
 //! (inline in the header), `Abrir` / `AbrirFinder`, `WorkAreaFor`,
 //! `ApplyWorkArea`, `PastaDoApp`, `Quit`, `Nossa`, `PastaProtegida`,
 //! `AlheiasNoTopo` / `DevolveAlheias`, `OpenCalculator` / `OpenForceQuit` /
-//! `OpenMonitor` / `OpenSettings`, `Sound`, `NaInterface`.
-//! Stubbed: `RodarNativo` (full startup sequence), `ThreadDeGancho`,
-//! `NaoIncomodar` (Focus Assist state).
+//! `OpenMonitor` / `OpenSettings`, `Sound`, `NaInterface`, `RodarNativo`
+//! (startup sequence), `ThreadDeGancho` (thread priority / power
+//! throttling), `NaoIncomodar` (Focus Assist + fullscreen check).
 
 use crate::{appdata_shell, from_wide, log_line, settings_path, wide};
 use std::collections::BTreeMap;
@@ -400,23 +400,227 @@ pub fn run_ui_queue() {
 }
 
 /// `shell::RodarNativo(dll, dirBin, logPath)` — the full native shell startup.
-/// Stub in this pass: the complete startup sequence (all panels, hooks,
-/// message window, low-level keyboard hook thread) cannot be faithfully
-/// completed here; the per-subsystem pieces live in their own modules.
+///
+/// Port of `RodarNativo` (`main.cpp`): DPI awareness, globals,
+/// COM, the GPU/UI init, the panel windows, the subsystem watchers,
+/// the `ShellMensagens` message window, the shell hook and the
+/// message loop (`mesa::Pulse` + `sentinela` tracking per message).
+/// The parts with no Rust port yet are left out and noted inline:
+/// the message window's `MsgProc` command handling (other messages
+/// go to `DefWindowProcW`), the low-level keyboard `KeyThread`
+/// (`menus.cpp` / `gancho`), and the foreground `OnWinEvent`
+/// fullscreen check — the panels and watchers themselves are the
+/// ported ones, so the shell starts and runs with them.
 pub fn rodar_nativo() -> i32 {
-    unimplemented!("Win32: shell::RodarNativo (full shell startup sequence)")
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+    use windows::Win32::UI::HiDpi::{SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, RegisterClassW, RegisterShellHookWindow,
+        SetTimer, TranslateMessage, HMENU, MSG, WINDOW_EX_STYLE, WNDCLASSW, WM_DESTROY,
+        WS_EX_TOOLWINDOW, WS_POPUP, WNDCLASS_STYLES,
+    };
+    NATIVO.store(true, Ordering::Relaxed);
+    unsafe {
+        let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+    init_globals();
+    let hi = INST.get().map(|s| s.0).unwrap_or_default();
+    let dir_bin = dir();
+    log_line(&format!("shell nativo iniciando (pid {}), pasta {dir_bin}", unsafe {
+        windows::Win32::System::Threading::GetCurrentProcessId()
+    }));
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+    crate::context_menu::init(hi, crate::context_menu::Options { demo: false, fade_ms: 0 });
+    if !crate::ui::init() {
+        log_line("erro: Direct2D/DirectWrite");
+        return 1;
+    }
+    crate::apps::load(&format!("{dir_bin}\\{}", nomes::EXE_FINDER));
+    crate::apps::refresh();
+
+    // Message window (`ShellMensagens`): runs `NaInterface` closures
+    // posted with `MSG_RUN_UI` and quits on destroy.
+    unsafe extern "system" fn msg_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> windows::Win32::Foundation::LRESULT {
+        use windows::Win32::UI::WindowsAndMessaging::PostQuitMessage;
+        if m == crate::shell_main::MSG_RUN_UI {
+            crate::shell::run_ui_queue();
+            return windows::Win32::Foundation::LRESULT(0);
+        }
+        if m == WM_DESTROY {
+            unsafe { PostQuitMessage(0) };
+            return windows::Win32::Foundation::LRESULT(0);
+        }
+        DefWindowProcW(h, m, w, l)
+    }
+    let cls = wide("ShellMensagens");
+    let wc = WNDCLASSW {
+        style: WNDCLASS_STYLES(0),
+        lpfnWndProc: Some(msg_proc),
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: hi,
+        hIcon: Default::default(),
+        hCursor: Default::default(),
+        hbrBackground: Default::default(),
+        lpszMenuName: PCWSTR::null(),
+        lpszClassName: PCWSTR::from_raw(cls.as_ptr()),
+    };
+    let msg_wnd = unsafe {
+        let _ = RegisterClassW(&wc);
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            PCWSTR::from_raw(cls.as_ptr()),
+            PCWSTR::null(),
+            WS_POPUP,
+            0, 0, 0, 0,
+            HWND::default(),
+            HMENU::default(),
+            hi,
+            None,
+        )
+    };
+    let Ok(msg_wnd) = msg_wnd else {
+        log_line("erro criando a janela de mensagens");
+        return 1;
+    };
+    unsafe {
+        crate::shell_main::MSG_WND = msg_wnd;
+        let _ = RegisterShellHookWindow(msg_wnd);
+    }
+
+    let ok = crate::menubar::create(hi)
+        && crate::dock::create(hi)
+        && crate::launchpad::create(hi)
+        && crate::missioncontrol::create(hi)
+        && crate::central::create(hi)
+        && crate::spotlight::create(hi)
+        && crate::alertas::create(hi)
+        && crate::sobre::create(hi)
+        && crate::seletor::create(hi)
+        && crate::som::create(hi);
+    if !ok {
+        log_line("erro criando as janelas");
+        return 1;
+    }
+    crate::instalados::start();
+    crate::indice::start();
+    crate::revelar::start();
+    crate::ponteiro::start();
+    crate::genio::create(hi);
+    crate::widgets::create(hi);
+    crate::notificacoes::create(hi);
+    crate::ilha::create(hi);
+    crate::notarapida::create();
+    crate::progresso::create(hi);
+    crate::cantos::start();
+    crate::tray::start(Box::new(|| crate::menubar::update()));
+    crate::menus::start();
+    crate::dialogs::start();
+    crate::pastas::start();
+    if std::path::Path::new("C:\\Users\\Public\\MacMesa-desligada.txt").exists() {
+        log_line("MacMesa-desligada.txt: a mesa fica com o Windows");
+    } else {
+        crate::mesa::start(hi, msg_wnd);
+    }
+    crate::limites::start();
+    crate::sombras::start();
+    if std::path::Path::new("C:\\Users\\Public\\MacInjecao-desligada.txt").exists() {
+        log_line("MacInjecao-desligada.txt: nada é carregado nos outros programas");
+    } else {
+        crate::janelas::start();
+    }
+    crate::barras::start();
+    apply_work_area();
+    unsafe {
+        let _ = SetTimer(msg_wnd, 1, 1000, None);
+        let _ = SetTimer(msg_wnd, 9, 3000, None);
+    }
+    log_line("pronto (nativo)");
+    crate::sentinela::start(msg_wnd);
+    let mut msg = MSG::default();
+    unsafe {
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+            crate::mesa::pulse();
+            crate::sentinela::ULTIMA_MSG.store(msg.message, Ordering::Relaxed);
+            crate::sentinela::ULTIMA_JANELA.store(msg.hwnd.0 as isize, Ordering::Relaxed);
+            let _ = TranslateMessage(&msg);
+            let _ = DispatchMessageW(&msg);
+        }
+        let _ = windows::Win32::UI::WindowsAndMessaging::DeregisterShellHookWindow(msg_wnd);
+    }
+    log_line("shell nativo encerrado");
+    0
 }
 
 /// `shell::ThreadDeGancho()` — the low-level keyboard hook thread.
-/// Stub: hook installation lives in `janelas` / `C_ThemeWindow.dll`.
+///
+/// The C++ (`main.cpp`) does not install a hook here: it raises the
+/// *current* thread's priority and disables power throttling for it.
+/// Ported exactly.
 pub fn thread_de_gancho() {
-    unimplemented!("Hook: shell::ThreadDeGancho (low-level keyboard hook thread)")
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadInformation, SetThreadPriority, ThreadPowerThrottling,
+        THREAD_POWER_THROTTLING_STATE, THREAD_PRIORITY_HIGHEST,
+    };
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        // THREAD_POWER_THROTTLING_CURRENT_VERSION = 1,
+        // THREAD_POWER_THROTTLING_EXECUTION_SPEED = 1, state = 0.
+        let state = THREAD_POWER_THROTTLING_STATE { Version: 1, ControlMask: 1, StateMask: 0 };
+        let _ = SetThreadInformation(
+            GetCurrentThread(),
+            ThreadPowerThrottling,
+            &state as *const THREAD_POWER_THROTTLING_STATE as *const std::ffi::c_void,
+            std::mem::size_of::<THREAD_POWER_THROTTLING_STATE>() as u32,
+        );
+    }
 }
 
 /// `shell::NaoIncomodar(mon)` — Focus Assist / Do-Not-Disturb state.
-/// Stub: the Focus Assist registry state is not read in this pass.
-pub fn nao_incomodar(_mon: windows::Win32::Graphics::Gdi::HMONITOR) -> bool {
-    unimplemented!("Win32: shell::NaoIncomodar (Focus Assist state)")
+///
+/// Port of `NaoIncomodar` (`main.cpp`): `SHQueryUserNotificationState`
+/// (`QUNS_BUSY` / presentation / D3D fullscreen) or a fullscreen
+/// foreground window on `mon` (when `mon` is null, any monitor).
+pub fn nao_incomodar(mon: windows::Win32::Graphics::Gdi::HMONITOR) -> bool {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITOR_DEFAULTTONEAREST, MONITORINFO};
+    use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN};
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    if let Ok(q) = unsafe { SHQueryUserNotificationState() } {
+        if q == QUNS_RUNNING_D3D_FULL_SCREEN || q == QUNS_PRESENTATION_MODE || q == QUNS_BUSY {
+            return true;
+        }
+    }
+    let fg = unsafe { GetForegroundWindow() };
+    if fg == HWND::default() || !is_fullscreen(fg) {
+        return false;
+    }
+    if mon.0.is_null() {
+        return true;
+    }
+    unsafe { MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) == mon }
+}
+
+/// Whether `h` covers its monitor entirely (fullscreen check used by
+/// `NaoIncomodar`, mirroring `IsFullscreen` in `main.cpp`).
+fn is_fullscreen(h: HWND) -> bool {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITOR_DEFAULTTONEAREST, MONITORINFO};
+    let mut r = RECT::default();
+    unsafe {
+        if windows::Win32::UI::WindowsAndMessaging::GetWindowRect(h, &mut r).is_err() {
+            return false;
+        }
+        let mon = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if GetMonitorInfoW(mon, &mut mi).as_bool() {
+            return r.left <= mi.rcMonitor.left
+                && r.top <= mi.rcMonitor.top
+                && r.right >= mi.rcMonitor.right
+                && r.bottom >= mi.rcMonitor.bottom;
+        }
+    }
+    false
 }
 
 /// Known-folder path helper (used by `PastaDoApp` and others).

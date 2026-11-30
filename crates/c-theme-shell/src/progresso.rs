@@ -26,7 +26,19 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WINEVENT_OUTOFCONTEXT,
     WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_POPUP,
 };
+use windows::Win32::Graphics::Direct2D::{
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_ROUNDED_RECT, ID2D1DeviceContext, ID2D1Geometry,
+    ID2D1RenderTarget, ID2D1SolidColorBrush,
+};
+use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_POINT_2F, D2D_RECT_F};
+use windows::Win32::Graphics::DirectWrite::{
+    DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+    DWRITE_MEASURING_MODE_NATURAL, DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWRITE_WORD_WRAPPING_NO_WRAP, IDWriteTextFormat,
+};
 use windows::core::PCWSTR;
+use windows::core::Interface;
 
 const WM_PG_SNAP: u32 = WM_APP + 0x50;
 const WM_PG_TICK: u32 = WM_APP + 0x51;
@@ -82,6 +94,7 @@ pub struct WinSnap {
 
 #[derive(Clone, Default)]
 pub struct Row {
+    pub kind: Kind,
     pub line1: String,
     pub line2: String,
     pub pct: i32,
@@ -145,7 +158,7 @@ pub fn time_text(text: &str) -> String {
 
 /// `progresso::MakeRow(tile)` — build a display row from a tile.
 pub fn make_row(t: &Tile) -> Row {
-    let mut r = Row { pct: t.pct, paused: t.paused, can_pause: t.can_pause, ..Default::default() };
+    let mut r = Row { kind: t.kind, pct: t.pct, paused: t.paused, can_pause: t.can_pause, ..Default::default() };
     let action = match t.kind {
         Kind::Copy => "Copiando",
         Kind::Move => "Movendo",
@@ -255,11 +268,15 @@ struct Panel {
     snaps: Vec<WinSnap>,
     selected: usize,
     timer: usize,
+    gpu: crate::ui::GpuSurface,
+    glass: bool,
+    hover: i32,
+    press: i32,
 }
 
 impl Default for Panel {
     fn default() -> Self {
-        Self { wnd: HWND::default(), back: HWND::default(), hook: HWINEVENTHOOK::default(), snaps: Vec::new(), selected: 0, timer: 0 }
+        Self { wnd: HWND::default(), back: HWND::default(), hook: HWINEVENTHOOK::default(), snaps: Vec::new(), selected: 0, timer: 0, gpu: crate::ui::GpuSurface::default(), glass: false, hover: -1, press: -1 }
     }
 }
 
@@ -560,9 +577,356 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
     }
 }
 
-/// `progresso::Paint(h)` — Direct2D painting of the panel (stub).
-pub fn paint(_h: HWND) {
-    unimplemented!("Direct2D: progresso::Paint")
+/// Panel geometry helpers (`progresso.cpp`): `PAD` / `ICON` / `BTN`
+/// depend on the Golden theme, `TitleH` / `Radius` on Tahoe.
+fn pad() -> f32 {
+    if crate::liquid::golden() { 22.0 } else { 16.0 }
+}
+fn icon() -> f32 {
+    if crate::liquid::golden() { 32.0 } else { 38.0 }
+}
+fn btn() -> f32 {
+    if crate::liquid::golden() { 11.0 } else { 16.0 }
+}
+fn title_h() -> f32 {
+    if crate::liquid::on() { 32.0 } else { 28.0 }
+}
+fn radius() -> f32 {
+    if crate::liquid::golden() {
+        16.0
+    } else if crate::liquid::on() {
+        22.0
+    } else {
+        10.0
+    }
+}
+fn panel_h(nrows: usize) -> f32 {
+    title_h() + nrows.max(1) as f32 * ROW as f32 + 6.0
+}
+
+/// `Title()` (`progresso.cpp`): the panel title from the rows' kinds.
+fn title_text(rows: &[Row]) -> &'static str {
+    if rows.is_empty() {
+        return "Copiar";
+    }
+    let k = rows[0].kind;
+    if rows.iter().any(|r| r.kind != k) {
+        return "Progresso";
+    }
+    match k {
+        Kind::Copy => "Copiar",
+        Kind::Move => "Mover",
+        Kind::Delete => "Apagar",
+        Kind::Extract => "Expandir",
+        Kind::Compress => "Comprimir",
+        Kind::Other => "Progresso",
+    }
+}
+
+fn color(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
+    D2D1_COLOR_F { r, g, b, a }
+}
+
+fn rect(l: f32, t: f32, r: f32, b: f32) -> D2D_RECT_F {
+    D2D_RECT_F { left: l, top: t, right: r, bottom: b }
+}
+
+/// `CloseRect()` (`progresso.cpp`).
+fn close_rect_f() -> D2D_RECT_F {
+    let cy = title_h() / 2.0;
+    let d = if crate::liquid::on() { 14.0 } else { 12.0 };
+    let x = if crate::liquid::golden() { 9.0 } else { 13.0 };
+    rect(x, cy - d / 2.0, x + d, cy + d / 2.0)
+}
+
+/// `StopRect(i)` (`progresso.cpp`).
+fn stop_rect_f(i: usize) -> D2D_RECT_F {
+    let b = btn();
+    if crate::liquid::golden() {
+        let y = title_h() + i as f32 * ROW as f32 + 23.5;
+        rect(W as f32 - 14.0 - b, y - b / 2.0, W as f32 - 14.0, y + b / 2.0)
+    } else {
+        let y = title_h() + i as f32 * ROW as f32 + 31.0;
+        rect(W as f32 - pad() - b, y - b / 2.0, W as f32 - pad(), y + b / 2.0)
+    }
+}
+
+/// `PauseRect(i)` (`progresso.cpp`).
+fn pause_rect_f(i: usize) -> D2D_RECT_F {
+    let r = stop_rect_f(i);
+    let b = btn();
+    rect(r.left - b - 8.0, r.top, r.left - 8.0, r.bottom)
+}
+
+/// `Trimmed(size, w, a)` (`progresso.cpp`): a text format with
+/// ellipsis trimming.
+fn trimmed(size: f32, w: DWRITE_FONT_WEIGHT, a: DWRITE_TEXT_ALIGNMENT) -> Option<IDWriteTextFormat> {
+    let tf = crate::ui::format(size, w, false, a)?;
+    unsafe {
+        let _ = tf.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        if let Some(dw) = crate::ui::DW.get() {
+            if let Ok(sign) = dw.CreateEllipsisTrimmingSign(&tf) {
+                let tr = DWRITE_TRIMMING {
+                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                    delimiter: 0,
+                    delimiterCount: 0,
+                };
+                let _ = tf.SetTrimming(&tr, &sign);
+            }
+        }
+    }
+    Some(tf)
+}
+
+/// `DrawText` (`progresso.cpp`): draw clipped text.
+fn draw_text(dc: &ID2D1DeviceContext, s: &str, tf: &IDWriteTextFormat, r: D2D_RECT_F, br: &ID2D1SolidColorBrush) {
+    let rt: &ID2D1RenderTarget = dc;
+    let u: Vec<u16> = s.encode_utf16().collect();
+    unsafe {
+        let _ = rt.DrawText(&u, tf, &r, br, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+    }
+}
+
+/// `progresso::Paint(h)` — Direct2D painting of the panel.
+///
+/// Direct port of `Paint()` (`progresso.cpp`): glass background (or
+/// the GPU-surface fallback), the liquid rim, the three traffic-light
+/// dots, the title, and one row per tile (folder/trash icon, lines,
+/// progress track, pause/stop buttons). Differences from the C++,
+/// noted in the code: the row progress uses `pct` directly (the
+/// smoothed `shown` value is not kept in this pass), the gel gloss
+/// on the close dot (`semaforo::Gloss`, a bitmap renderer) is not
+/// drawn, and the open/close `Motion()` fade is not applied (no
+/// open/close timestamps are kept).
+pub fn paint(h: HWND) {
+    let (rows, wnd, back, glass, hover, press) = {
+        let p = panel().lock().unwrap();
+        let rows: Vec<Row> = p.snaps.iter().flat_map(|s| s.tiles.iter().map(make_row)).collect();
+        (rows, p.wnd, p.back, p.glass, p.hover, p.press)
+    };
+    if wnd == HWND::default() {
+        return;
+    }
+    let _ = h;
+    let sc = crate::ui::scale(wnd);
+    let hh = panel_h(rows.len());
+    let wpx = (W as f32 * sc).round() as i32;
+    let hpx = (hh * sc).round() as i32;
+    let dark = crate::ui::dark();
+    let tahoe = crate::liquid::on();
+    let golden = crate::liquid::golden();
+    let r = radius();
+    if glass {
+        let tint = if golden {
+            if dark { color(0.17, 0.17, 0.17, 0.98) } else { color(1.0, 1.0, 1.0, 0.98) }
+        } else if dark {
+            color(0.15, 0.15, 0.16, if tahoe { 0.62 } else { 0.84 })
+        } else {
+            color(0.95, 0.95, 0.96, if tahoe { 0.55 } else { 0.80 })
+        };
+        crate::backdrop::set_pieces(
+            back,
+            wpx as f32,
+            hpx as f32,
+            &[crate::backdrop::Piece { r: rect(0.0, 0.0, wpx as f32, hpx as f32), radius: r * sc, ..Default::default() }],
+            tint,
+            30.0,
+        );
+    }
+    let mut p = panel().lock().unwrap();
+    let Some(dc) = crate::ui::gpu_begin(&mut p.gpu, wpx, hpx, sc) else {
+        return;
+    };
+    let rt: &ID2D1RenderTarget = &dc;
+    let Ok(br) = (unsafe { rt.CreateSolidColorBrush(&color(0.0, 0.0, 0.0, 1.0), None) }) else {
+        crate::ui::gpu_end(&mut p.gpu);
+        return;
+    };
+    unsafe {
+        if !glass {
+            br.SetColor(&if dark { color(0.17, 0.17, 0.18, 0.97) } else { color(0.95, 0.95, 0.96, 0.97) });
+            dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(0.0, 0.0, W as f32, hh), radiusX: r, radiusY: r }, &br);
+        }
+        if golden {
+            br.SetColor(&if dark { color(1.0, 1.0, 1.0, 0.12) } else { color(0.0, 0.0, 0.0, 0.10) });
+            let _ = dc.DrawRoundedRectangle(
+                &D2D1_ROUNDED_RECT { rect: rect(0.5, 0.5, W as f32 - 0.5, hh - 0.5), radiusX: r - 0.5, radiusY: r - 0.5 },
+                &br,
+                1.0,
+                None,
+            );
+        } else if tahoe {
+            crate::liquid::rim(&dc, rect(0.0, 0.0, W as f32, hh), r, dark, 1.0, 1.0, -1.0, -1.0);
+        } else {
+            br.SetColor(&if dark { color(1.0, 1.0, 1.0, 0.16) } else { color(0.0, 0.0, 0.0, 0.14) });
+            let _ = dc.DrawRoundedRectangle(
+                &D2D1_ROUNDED_RECT { rect: rect(0.5, 0.5, W as f32 - 0.5, hh - 0.5), radiusX: r - 0.5, radiusY: r - 0.5 },
+                &br,
+                1.0,
+                None,
+            );
+        }
+    }
+    let text = if dark { color(1.0, 1.0, 1.0, 0.90) } else { color(0.0, 0.0, 0.0, 0.85) };
+    let gray = if dark { color(1.0, 1.0, 1.0, 0.55) } else { color(0.0, 0.0, 0.0, 0.50) };
+    // Traffic-light dots.
+    unsafe {
+        let c = close_rect_f();
+        let d = c.right - c.left;
+        let gap = if tahoe { 9.0 } else { 8.0 };
+        for k in 0..3 {
+            let e = D2D1_ELLIPSE {
+                point: D2D_POINT_2F { x: c.left + d / 2.0 + k as f32 * (d + gap), y: (c.top + c.bottom) / 2.0 },
+                radiusX: d / 2.0,
+                radiusY: d / 2.0,
+            };
+            let mut col = if k == 0 {
+                color(1.0, 0.373, 0.341, 1.0)
+            } else if dark {
+                color(1.0, 1.0, 1.0, 0.16)
+            } else {
+                color(0.0, 0.0, 0.0, 0.13)
+            };
+            if golden && k == 1 {
+                col = color(0.996, 0.737, 0.18, 1.0);
+            }
+            br.SetColor(&col);
+            dc.FillEllipse(&e, &br);
+            if k == 0 {
+                br.SetColor(&color(0.75, 0.2, 0.18, 0.6));
+                let _ = dc.DrawEllipse(
+                    &D2D1_ELLIPSE { point: e.point, radiusX: d / 2.0 - 0.25, radiusY: d / 2.0 - 0.25 },
+                    &br,
+                    0.5,
+                    None,
+                );
+                if hover == 0 {
+                    br.SetColor(&color(0.30, 0.0, 0.0, 0.8));
+                    let q = d * 0.2;
+                    let _ = dc.DrawLine(D2D_POINT_2F { x: e.point.x - q, y: e.point.y - q }, D2D_POINT_2F { x: e.point.x + q, y: e.point.y + q }, &br, 1.2, None);
+                    let _ = dc.DrawLine(D2D_POINT_2F { x: e.point.x - q, y: e.point.y + q }, D2D_POINT_2F { x: e.point.x + q, y: e.point.y - q }, &br, 1.2, None);
+                }
+            }
+        }
+    }
+    if !golden {
+        if let Some(tt) = trimmed(13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER) {
+            unsafe {
+                let _ = tt.SetParagraphAlignment(windows::Win32::Graphics::DirectWrite::DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                br.SetColor(&if dark { color(1.0, 1.0, 1.0, 0.80) } else { color(0.0, 0.0, 0.0, 0.75) });
+            }
+            draw_text(&dc, title_text(&rows), &tt, rect(90.0, 0.0, W as f32 - 90.0, title_h()), &br);
+        }
+    }
+    let t1 = trimmed(12.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING);
+    let t2 = trimmed(if golden { 13.0 } else { 11.0 }, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING);
+    let accent = if dark { color(0.04, 0.52, 1.0, 1.0) } else { color(0.0, 0.48, 1.0, 1.0) };
+    let now = (crate::now_ms() / 1000.0) as f32;
+    let pad_v = pad();
+    let icon_v = icon();
+    for (i, row) in rows.iter().enumerate() {
+        let y = title_h() + i as f32 * ROW as f32;
+        unsafe {
+            if i > 0 {
+                br.SetColor(&if dark { color(1.0, 1.0, 1.0, 0.10) } else { color(0.0, 0.0, 0.0, 0.09) });
+                dc.FillRectangle(&rect(pad_v + icon_v + 12.0, y, W as f32 - pad_v, y + 1.0 / sc.max(1.0)), &br);
+            }
+        }
+        let ic = if golden {
+            rect(pad_v, y + 8.0, pad_v + icon_v, y + 8.0 + icon_v)
+        } else {
+            rect(pad_v, y + 14.0, pad_v + icon_v, y + 14.0 + icon_v)
+        };
+        if row.kind == Kind::Delete {
+            crate::ui::draw_trash(rt, ic, true);
+        } else {
+            crate::ui::draw_folder(rt, ic, '\0');
+        }
+        let x0 = if golden { 62.0 } else { pad_v + icon_v + 12.0 };
+        let xr = (if row.can_pause { pause_rect_f(i).left } else { stop_rect_f(i).left }) - 10.0;
+        unsafe {
+            br.SetColor(&text);
+        }
+        if let Some(t1) = &t1 {
+            draw_text(
+                &dc,
+                &row.line1,
+                t1,
+                if golden { rect(x0, y + 4.0, W as f32 - 14.0, y + 20.0) } else { rect(x0, y + 9.0, W as f32 - pad_v, y + 26.0) },
+                &br,
+            );
+        }
+        let bh = if golden { 8.0 } else if tahoe { 6.0 } else { 5.0 };
+        let by = if golden { y + 23.5 - bh / 2.0 } else { y + 31.0 - bh / 2.0 };
+        let track = rect(x0, by, xr, by + bh);
+        unsafe {
+            br.SetColor(&if dark { color(1.0, 1.0, 1.0, 0.14) } else { color(0.0, 0.0, 0.0, 0.10) });
+            dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: track, radiusX: bh / 2.0, radiusY: bh / 2.0 }, &br);
+            br.SetColor(&if row.paused { gray } else { accent });
+            let tw = track.right - track.left;
+            if row.pct < 0 && !row.paused {
+                let seg = tw * 0.25;
+                let u = ((now * 2.6).sin() + 1.0) / 2.0;
+                let a = track.left + u * (tw - seg);
+                dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(a, by, a + seg, by + bh), radiusX: bh / 2.0, radiusY: bh / 2.0 }, &br);
+            } else if row.pct >= 0 {
+                let wfill = bh.max(tw * row.pct as f32 / 100.0);
+                dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(track.left, by, track.left + wfill, by + bh), radiusX: bh / 2.0, radiusY: bh / 2.0 }, &br);
+            }
+            br.SetColor(&gray);
+        }
+        if let Some(t2) = &t2 {
+            draw_text(
+                &dc,
+                &row.line2,
+                t2,
+                if golden { rect(x0, y + 33.0, W as f32 - 14.0, y + 51.0) } else { rect(x0, y + 40.0, W as f32 - pad_v, y + 56.0) },
+                &br,
+            );
+        }
+        let first_btn = if row.can_pause { 0 } else { 1 };
+        for b in first_btn..2 {
+            let rc = if b == 0 { pause_rect_f(i) } else { stop_rect_f(i) };
+            let id = if b == 0 { 1 + 2 * i as i32 } else { 2 + 2 * i as i32 };
+            let cpt = D2D_POINT_2F { x: (rc.left + rc.right) / 2.0, y: (rc.top + rc.bottom) / 2.0 };
+            let rad = btn() / 2.0;
+            let k = if press == id { 0.62 } else if hover == id { 0.52 } else { 0.40 };
+            unsafe {
+                br.SetColor(&if dark { color(1.0, 1.0, 1.0, k * 0.9) } else { color(0.0, 0.0, 0.0, k * 0.85) });
+                dc.FillEllipse(&D2D1_ELLIPSE { point: cpt, radiusX: rad, radiusY: rad }, &br);
+                br.SetColor(&if dark { color(0.12, 0.12, 0.13, 1.0) } else { color(1.0, 1.0, 1.0, 1.0) });
+                if b == 1 {
+                    let q = rad * 0.38;
+                    let _ = dc.DrawLine(D2D_POINT_2F { x: cpt.x - q, y: cpt.y - q }, D2D_POINT_2F { x: cpt.x + q, y: cpt.y + q }, &br, 1.6, None);
+                    let _ = dc.DrawLine(D2D_POINT_2F { x: cpt.x - q, y: cpt.y + q }, D2D_POINT_2F { x: cpt.x + q, y: cpt.y - q }, &br, 1.6, None);
+                } else if row.paused {
+                    if let Ok(factory) = dc.GetFactory() {
+                        if let Ok(g) = factory.CreatePathGeometry() {
+                            if let Ok(sk) = g.Open() {
+                                sk.BeginFigure(
+                                    D2D_POINT_2F { x: cpt.x - rad * 0.28, y: cpt.y - rad * 0.42 },
+                                    windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_BEGIN_FILLED,
+                                );
+                                sk.AddLine(D2D_POINT_2F { x: cpt.x + rad * 0.45, y: cpt.y });
+                                sk.AddLine(D2D_POINT_2F { x: cpt.x - rad * 0.28, y: cpt.y + rad * 0.42 });
+                                sk.EndFigure(windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_END_CLOSED);
+                                let _ = sk.Close();
+                                if let Ok(geo) = g.cast::<ID2D1Geometry>() {
+                                    let _ = dc.FillGeometry(&geo, &br, None);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let bw = rad * 0.22;
+                    let bhh = rad * 0.42;
+                    dc.FillRectangle(&rect(cpt.x - bw * 1.9, cpt.y - bhh, cpt.x - bw * 0.6, cpt.y + bhh), &br);
+                    dc.FillRectangle(&rect(cpt.x + bw * 0.6, cpt.y - bhh, cpt.x + bw * 1.9, cpt.y + bhh), &br);
+                }
+            }
+        }
+    }
+    crate::ui::gpu_end(&mut p.gpu);
 }
 
 /// `progresso::Owns(h)` — true when `h` is the panel or one of its hidden
@@ -633,6 +997,8 @@ pub fn create(_hi: windows::Win32::Foundation::HINSTANCE) -> bool {
         let mut p = panel().lock().unwrap();
         p.wnd = wnd;
         p.back = back;
+        p.gpu.hwnd = wnd;
+        p.glass = crate::backdrop::attach(back);
         p.hook = SetWinEventHook(
             EVENT_OBJECT_CREATE,
             EVENT_OBJECT_LOCATIONCHANGE,

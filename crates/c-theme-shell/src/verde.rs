@@ -22,6 +22,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_PAINT, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_MAXIMIZEBOX, WS_POPUP, WS_THICKFRAME, WA_INACTIVE,
 };
+use windows::Win32::Graphics::Direct2D::{
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ROUNDED_RECT, ID2D1RenderTarget, ID2D1SolidColorBrush,
+};
+use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_POINT_2F, D2D_RECT_F};
+use windows::Win32::Graphics::DirectWrite::{
+    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_WORD_WRAPPING_NO_WRAP,
+    IDWriteTextFormat,
+};
 use windows::core::PCWSTR;
 
 // Panel geometry (from verde.cpp).
@@ -292,6 +301,7 @@ struct Tiling {
     alt: bool,
     sub: bool,
     hover: i32,
+    gpu: crate::ui::GpuSurface,
 }
 
 // `Tiling` is only ever touched behind the `TILING` mutex (see `crate::Shared`).
@@ -300,7 +310,7 @@ unsafe impl Sync for Tiling {}
 
 impl Default for Tiling {
     fn default() -> Self {
-        Self { wnd: HWND::default(), back: HWND::default(), target: HWND::default(), glass: false, alt: false, sub: false, hover: -1 }
+        Self { wnd: HWND::default(), back: HWND::default(), target: HWND::default(), glass: false, alt: false, sub: false, hover: -1, gpu: crate::ui::GpuSurface::default() }
     }
 }
 
@@ -423,9 +433,159 @@ unsafe extern "system" fn tiling_back_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM
     DefWindowProcW(h, m, w, l)
 }
 
-/// `tiling::Paint()` — Direct2D painting of the tiling panel (stub).
+/// `tiling::Paint()` — Direct2D painting of the tiling panel.
+///
+/// Direct port of `Paint()` (`verde.cpp`): the glass background (or
+/// the GPU-surface fallback), the liquid rim, the two section
+/// headers, the 8 layout cells with their mini window diagrams, the
+/// separators and the fullscreen row — then the backdrop pieces /
+/// fade for the glass background window.
 pub fn tiling_paint() {
-    unimplemented!("Direct2D: tiling::Paint")
+    let (wnd, back, glass, alt, sub, hover) = {
+        let t = tiling().lock().unwrap();
+        (t.wnd, t.back, t.glass, t.alt, t.sub, t.hover)
+    };
+    if wnd == HWND::default() || !unsafe { IsWindowVisible(wnd) }.as_bool() {
+        return;
+    }
+    let sc = crate::ui::scale(wnd);
+    let wpx = (W * sc).round() as i32;
+    let hpx = (H * sc).round() as i32;
+    let mut t = tiling().lock().unwrap();
+    let Some(dc) = crate::ui::gpu_begin(&mut t.gpu, wpx, hpx, sc) else {
+        return;
+    };
+    let dark = crate::ui::dark();
+    let text = if dark { D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.92 } } else { D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.88 } };
+    let text2 = if dark { D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.55 } } else { D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.50 } };
+    let accent = D2D1_COLOR_F { r: 0.0, g: 0.39, b: 0.88, a: 1.0 };
+    let rt: &ID2D1RenderTarget = &dc;
+    let Ok(br) = (unsafe { rt.CreateSolidColorBrush(&text, None) }) else {
+        crate::ui::gpu_end(&mut t.gpu);
+        return;
+    };
+    let rect = |l: f32, tp: f32, r: f32, b: f32| D2D_RECT_F { left: l, top: tp, right: r, bottom: b };
+    let all = rect(0.0, 0.0, W, H);
+    unsafe {
+        if !glass {
+            br.SetColor(&if dark { D2D1_COLOR_F { r: 0.17, g: 0.17, b: 0.18, a: 0.95 } } else { D2D1_COLOR_F { r: 0.96, g: 0.96, b: 0.965, a: 0.95 } });
+            dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: all, radiusX: R, radiusY: R }, &br);
+        }
+        crate::liquid::rim(&dc, all, R, dark, 1.0, 1.0, -1.0, -1.0);
+    }
+    let tf = crate::ui::format(13.0, DWRITE_FONT_WEIGHT_NORMAL, false, DWRITE_TEXT_ALIGNMENT_LEADING);
+    let th = crate::ui::format(13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, DWRITE_TEXT_ALIGNMENT_LEADING);
+    for f in [&tf, &th] {
+        if let Some(f) = f {
+            unsafe {
+                let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            }
+        }
+    }
+    let txt = |s: &str, f: &Option<IDWriteTextFormat>, r: D2D_RECT_F, col: D2D1_COLOR_F| {
+        let Some(f) = f else { return };
+        let u: Vec<u16> = s.encode_utf16().collect();
+        unsafe {
+            br.SetColor(&col);
+            let _ = rt.DrawText(&u, f, &r, &br, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+        }
+    };
+    let h1 = if (0..4).contains(&hover) {
+        c_theme_idioma::tr(ico_at(hover, alt).name).to_string()
+    } else {
+        c_theme_idioma::tr("Mover e Redimensionar").to_string()
+    };
+    let h2 = if (4..8).contains(&hover) {
+        c_theme_idioma::tr(ico_at(hover, alt).name).to_string()
+    } else {
+        c_theme_idioma::tr("Preencher e Organizar").to_string()
+    };
+    txt(&h1, &th, rect(M + 1.0, Y_H1, W - M, Y_H1 + 24.0), text2);
+    txt(&h2, &th, rect(M + 1.0, Y_H2, W - M, Y_H2 + 24.0), text2);
+    for k in 0..8 {
+        let (l, tp, r, b) = cell_rect(k);
+        let c = rect(l, tp, r, b);
+        let hot = hover == k;
+        unsafe {
+            if hot {
+                br.SetColor(&if dark { D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.12 } } else { D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.07 } });
+                dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: c, radiusX: 9.0, radiusY: 9.0 }, &br);
+            }
+        }
+        let cx = (c.left + c.right) / 2.0;
+        let cy = (c.top + c.bottom) / 2.0;
+        let (sw, sh) = (34.0f32, 24.0f32);
+        let s = rect(cx - sw / 2.0, cy - sh / 2.0, cx + sw / 2.0, cy + sh / 2.0);
+        let ic = ico_at(k, alt);
+        for i in 0..ic.n {
+            let q = ic.r[i];
+            let mut a = rect(
+                s.left + 2.5 + (sw - 5.0) * q[0],
+                s.top + 2.5 + (sh - 5.0) * q[1],
+                s.left + 2.5 + (sw - 5.0) * q[2],
+                s.top + 2.5 + (sh - 5.0) * q[3],
+            );
+            a.left += 0.75;
+            a.top += 0.75;
+            a.right -= 0.75;
+            a.bottom -= 0.75;
+            unsafe {
+                br.SetColor(&if hot { accent } else if i == 0 { text } else { text2 });
+                dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: a, radiusX: 2.0, radiusY: 2.0 }, &br);
+            }
+        }
+        unsafe {
+            br.SetColor(&if hot { accent } else { text2 });
+            let _ = dc.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: s, radiusX: 5.0, radiusY: 5.0 }, &br, 1.2, None);
+        }
+    }
+    for y in [Y_S1, Y_S2] {
+        unsafe {
+            br.SetColor(&if dark { D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.10 } } else { D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.10 } });
+            dc.FillRectangle(&rect(M, y + 5.0, W - M, y + 5.0 + 1.0 / sc), &br);
+        }
+    }
+    let (fl, ft, fr, fb) = fs_rect();
+    let fs = rect(fl, ft, fr, fb);
+    let fhot = hover == 8 || sub;
+    unsafe {
+        if fhot {
+            br.SetColor(&accent);
+            dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: fs, radiusX: 8.0, radiusY: 8.0 }, &br);
+        }
+    }
+    txt(
+        c_theme_idioma::tr("Tela Cheia"),
+        &tf,
+        rect(M + 1.0, fs.top, W - M, fs.bottom),
+        if fhot { D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 } } else { text },
+    );
+    unsafe {
+        let x = W - M - 6.0;
+        let y = (fs.top + fs.bottom) / 2.0;
+        br.SetColor(&if fhot { D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 } } else { text });
+        let _ = dc.DrawLine(D2D_POINT_2F { x: x - 2.0, y: y - 4.0 }, D2D_POINT_2F { x: x + 2.0, y }, &br, 1.5, None);
+        let _ = dc.DrawLine(D2D_POINT_2F { x: x + 2.0, y }, D2D_POINT_2F { x: x - 2.0, y: y + 4.0 }, &br, 1.5, None);
+    }
+    crate::ui::gpu_end(&mut t.gpu);
+    if glass {
+        let mut tint = if dark { D2D1_COLOR_F { r: 0.165, g: 0.165, b: 0.172, a: 0.85 } } else { D2D1_COLOR_F { r: 0.96, g: 0.96, b: 0.965, a: 0.77 } };
+        if crate::liquid::on() {
+            tint = if dark { D2D1_COLOR_F { r: 0.17, g: 0.165, b: 0.165, a: 0.90 } } else { D2D1_COLOR_F { r: 0.95, g: 0.945, b: 0.94, a: 0.86 } };
+            crate::backdrop::set_pieces(
+                back,
+                wpx as f32,
+                hpx as f32,
+                &[crate::backdrop::Piece { r: rect(0.0, 0.0, wpx as f32, hpx as f32), radius: R * sc, ..Default::default() }],
+                tint,
+                24.0,
+            );
+        } else {
+            crate::backdrop::set(back, wpx as f32, hpx as f32, R * sc, tint);
+        }
+        crate::backdrop::fade(back, 1.0, 1.0, 0.0, 0.0);
+    }
 }
 
 fn tiling_make() -> bool {
@@ -484,6 +644,7 @@ fn tiling_make() -> bool {
                 }
                 t.wnd = wnd;
                 t.back = back;
+                t.gpu.hwnd = wnd;
                 t.glass = crate::backdrop::attach(back);
                 crate::apps::ours().lock().unwrap().push(wnd);
                 crate::apps::ours().lock().unwrap().push(back);

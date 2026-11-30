@@ -72,10 +72,25 @@ pub fn volume(level: i32, muted: bool) {
     show_timed();
 }
 
-/// `ilha::BotaoMouse(x, y)` — the mouse button was pressed at (x, y)
-/// (stub: the island's interactive areas are Direct2D).
-pub fn botao_mouse(_x: i32, _y: i32) {
-    unimplemented!("Direct2D: ilha::BotaoMouse")
+/// `ilha::BotaoMouse(x, y)` — the mouse button was pressed at (x, y).
+///
+/// Port of `ilha::BotaoMouse` (`ilha.cpp`): posts `WM_IL_BOTAO`
+/// (`WM_APP + 7`) to the island window — `wparam = 1` (button down),
+/// `lparam` packing the coordinates. (The generic `Panel` window
+/// procedure has no island-specific handler for it yet, so the
+/// message is delivered but the island's interactive areas do not
+/// react to it in this pass.)
+pub fn botao_mouse(x: i32, y: i32) {
+    const WM_IL_BOTAO: u32 = 0x8000 + 7;
+    let Some(h) = ilha().hwnd() else { return };
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+            h,
+            WM_IL_BOTAO,
+            windows::Win32::Foundation::WPARAM(1),
+            windows::Win32::Foundation::LPARAM(((y as u32) << 16 | (x as u32 & 0xFFFF)) as isize),
+        );
+    }
 }
 
 /// `ilha::Brilho(v)` — show the brightness HUD on the island.

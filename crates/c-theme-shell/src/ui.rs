@@ -3,13 +3,12 @@
 //! Ported for real: `Init`, `Dark`, `Scale`, `Format`, `FormatFace`,
 //! `TextWidth`, `Bitmap`, `Surface` (`Begin`/`End`/`Free`), `GpuSurface`
 //! (`Gpu`, `GpuBegin`, `GpuEnd`, `GpuFree`, `GpuSoltarEscondida`,
-//! `GpuOffset`, `GpuScale`, `GpuMotion`), `FrameClock`/`FrameAck`,
-//! `Comp`, `D3D`, `CompSurface`, `CompCurve`, `ShellImage`, `ShellImageId`,
-//! `FileImage`, `TrimToSquare`, `Downscale`, `LoadPng`, `LoadPhoto`.
-//! Stubbed: `Acrylic` (`SetWindowCompositionAttribute` is undocumented),
-//! `GpuMotionAnim` / `GpuSlide` (DComp animation curves), `IconStyle` /
-//! `IconStyleKey` / `StyleIcon` / `PackIcon` (icon-pack settings key unknown
-//! in this pass), `DrawFolder` / `DrawTrash` (Direct2D paint).
+//! `GpuOffset`, `GpuScale`, `GpuMotion`, `GpuMotionAnim`, `GpuSlide`),
+//! `FrameClock`/`FrameAck`, `Comp`, `D3D`, `CompSurface`, `CompCurve`,
+//! `ShellImage`, `ShellImageId`, `FileImage`, `TrimToSquare`, `Downscale`,
+//! `LoadPng`, `LoadPhoto`, `Acrylic`, `IconStyle` / `IconStyleKey` /
+//! `StyleIcon` (incl. the `GlassIcon` pixel shader), `PackIcon`,
+//! `DrawFolder` / `DrawTrash`.
 
 use crate::{from_wide, log_line, wide};
 use std::sync::{Mutex, OnceLock};
@@ -17,13 +16,16 @@ use windows::Win32::Foundation::{BOOL, GENERIC_READ, HANDLE, HINSTANCE, HMODULE,
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
     D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES, D2D1_BITMAP_PROPERTIES1,
-    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE,
+    D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
     D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE,
-    D2D1_FEATURE_LEVEL_DEFAULT, ID2D1Bitmap, ID2D1Bitmap1, ID2D1Brush, ID2D1ColorContext, ID2D1Device,
-    ID2D1DeviceContext, ID2D1Factory1, ID2D1Image, ID2D1RenderTarget,
+    D2D1_FEATURE_LEVEL_DEFAULT, D2D1_ROUNDED_RECT, ID2D1Bitmap, ID2D1Bitmap1, ID2D1Brush, ID2D1ColorContext, ID2D1Device,
+    ID2D1DeviceContext, ID2D1Factory1, ID2D1Geometry, ID2D1GradientStopCollection, ID2D1Image, ID2D1LinearGradientBrush,
+    ID2D1RenderTarget, ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F,
+    D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
     D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
@@ -32,12 +34,12 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_SDK_VERSION, ID3D11Device,
 };
 use windows::Win32::Graphics::DirectComposition::{
-    DCompositionCreateDevice, IDCompositionAnimation, IDCompositionDevice, IDCompositionSurface,
-    IDCompositionVisual3,
+    DCompositionCreateDevice, IDCompositionAnimation, IDCompositionDevice, IDCompositionEffectGroup,
+    IDCompositionScaleTransform, IDCompositionSurface, IDCompositionVisual3,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT, IDWriteFactory, IDWriteTextFormat,
+    DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_MEASURING_MODE_NATURAL, DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER, IDWriteFactory, IDWriteTextFormat,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_PRESENT, DXGI_SCALING_STRETCH,
@@ -56,6 +58,8 @@ use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory, WICBitmapCacheOnDemand,
     WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
 };
+use windows::Win32::Storage::FileSystem::{GetFileAttributesW, INVALID_FILE_ATTRIBUTES};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Registry::{RegGetValueW, RRF_RT_REG_DWORD, HKEY_CURRENT_USER};
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::UI::Shell::{SHCreateItemFromParsingName, SHCreateItemFromIDList, IShellItemImageFactory, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY};
@@ -583,16 +587,98 @@ pub fn gpu_motion(s: &mut GpuSurface, scale_v: f32, cx: f32, cy: f32, opacity: f
 }
 
 /// `ui::GpuMotionAnim(s, cx, cy, escala, opac, passoMs)` — animated scale/fade.
-/// Stub: the DComp keyframe animation (`IDCompositionAnimation` curves) is
-/// not built in this pass.
-pub fn gpu_motion_anim(_s: &mut GpuSurface, _cx: f32, _cy: f32, _escala: &[f32], _opac: &[f32], _passo_ms: f32) {
-    unimplemented!("DirectComposition: ui::GpuMotionAnim (keyframe animation)")
+///
+/// Direct port of `ui::GpuMotionAnim` (`ui.cpp`): a cubic keyframe
+/// animation per segment (`AddCubic(i*dt, v[i], (v[i+1]-v[i])/dt, 0, 0)`
+/// + `End`), applied to a `IDCompositionScaleTransform` (centre
+/// `cx, cy`) and to the effect group's opacity.
+pub fn gpu_motion_anim(s: &mut GpuSurface, cx: f32, cy: f32, escala: &[f32], opac: &[f32], passo_ms: f32) {
+    let Some(v) = s.visual.as_ref() else { return };
+    let Some(comp) = comp() else { return };
+    if escala.len() < 2 || opac.len() < 2 {
+        return;
+    }
+    let dt = passo_ms.max(1.0) / 1000.0;
+    let curve = |vals: &[f32]| -> Option<IDCompositionAnimation> {
+        let anim = unsafe { comp.CreateAnimation().ok()? };
+        unsafe {
+            for i in 0..vals.len() - 1 {
+                let _ = anim.AddCubic(
+                    i as f64 * dt as f64,
+                    vals[i],
+                    (vals[i + 1] - vals[i]) / dt,
+                    0.0,
+                    0.0,
+                );
+            }
+            let _ = anim.End((vals.len() - 1) as f64 * dt as f64, *vals.last().unwrap());
+        }
+        Some(anim)
+    };
+    if let Ok(st) = unsafe { comp.CreateScaleTransform() } {
+        let _ = unsafe { st.SetCenterX2(cx) };
+        let _ = unsafe { st.SetCenterY2(cy) };
+        if let Some(a) = curve(escala) {
+            let _ = unsafe { st.SetScaleX(&a) };
+            let _ = unsafe { st.SetScaleY(&a) };
+        }
+        let _ = unsafe { v.SetTransform(&st) };
+    }
+    if let Ok(e) = unsafe { comp.CreateEffectGroup() } {
+        if let Some(a) = curve(opac) {
+            let _ = unsafe { e.SetOpacity(&a) };
+        }
+        let _ = unsafe { v.SetEffect(&e) };
+    }
+    if let Some(c) = comp_opt() {
+        unsafe { let _ = c.Commit(); }
+    }
+}
+
+/// The shared DComp device, if already created (no creation here, so a
+/// failed `comp()` call does not re-trigger device creation).
+fn comp_opt() -> Option<IDCompositionDevice> {
+    DCOMP.get().map(|c| c.0.clone())
 }
 
 /// `ui::GpuSlide(s, fromX, fromY, toX, toY, ms)` — animated slide.
-/// Stub: the DComp keyframe animation is not built in this pass.
-pub fn gpu_slide(_s: &mut GpuSurface, _from_x: f32, _from_y: f32, _to_x: f32, _to_y: f32, _ms: f32) {
-    unimplemented!("DirectComposition: ui::GpuSlide (keyframe animation)")
+///
+/// Direct port of `ui::GpuSlide` (`ui.cpp`): one cubic
+/// (`AddCubic(0, a, 3d/T, -3d/T², d/T³)` + `End(T, b)`) per axis,
+/// applied to the visual's offsets; falls back to the final offsets
+/// when an animation cannot be built.
+pub fn gpu_slide(s: &mut GpuSurface, from_x: f32, from_y: f32, to_x: f32, to_y: f32, ms: f32) {
+    let Some(v) = s.visual.as_ref() else { return };
+    let Some(comp) = comp() else { return };
+    let t = ms.max(1.0) / 1000.0;
+    let curve = |a: f32, b: f32| -> Option<IDCompositionAnimation> {
+        let anim = unsafe { comp.CreateAnimation().ok()? };
+        let d = b - a;
+        unsafe {
+            let _ = anim.AddCubic(0.0, a, 3.0 * d / t, -3.0 * d / (t * t), d / (t * t * t));
+            let _ = anim.End(t as f64, b);
+        }
+        Some(anim)
+    };
+    match curve(from_x, to_x) {
+        Some(ax) => {
+            let _ = unsafe { v.SetOffsetX(&ax) };
+        }
+        None => {
+            let _ = unsafe { v.SetOffsetX2(to_x) };
+        }
+    }
+    match curve(from_y, to_y) {
+        Some(ay) => {
+            let _ = unsafe { v.SetOffsetY(&ay) };
+        }
+        None => {
+            let _ = unsafe { v.SetOffsetY2(to_y) };
+        }
+    }
+    if let Some(c) = comp_opt() {
+        unsafe { let _ = c.Commit(); }
+    }
 }
 
 /// `ui::FrameClock(hwnd, msg, on)` — ~60 Hz timer posting `msg` to `hwnd`.
@@ -654,21 +740,94 @@ pub fn comp_curve(v: &[f32], dur_sec: f32) -> Option<IDCompositionAnimation> {
 }
 
 /// `ui::Acrylic(h, tintABGR)` — acrylic blur behind a window.
-/// Stub: the C++ implementation uses the undocumented
-/// `SetWindowCompositionAttribute` (`WCA_ACCENT_POLICY`).
-pub fn acrylic(_h: HWND, _tint_abgr: u32) {
-    unimplemented!("Win32: ui::Acrylic (SetWindowCompositionAttribute, undocumented)")
+///
+/// Port of `ui::Acrylic` (`ui.cpp`): the undocumented
+/// `SetWindowCompositionAttribute` is resolved at runtime from
+/// `user32.dll` and called with an `ACCENT_POLICY` (`state = 4`,
+/// `ACCENT_ENABLE_ACRYLICBLURBEHIND`) whose alpha is adjusted by
+/// `backdrop::AdjustAlpha`.
+pub fn acrylic(h: HWND, tint_abgr: u32) {
+    #[repr(C)]
+    struct AccentPolicy {
+        state: i32,
+        flags: i32,
+        gradient: u32,
+        anim: i32,
+    }
+    #[repr(C)]
+    struct WcaData {
+        attr: i32,
+        data: *mut std::ffi::c_void,
+        size: usize,
+    }
+    type SetWindowCompositionAttributeFn = unsafe extern "system" fn(HWND, *mut WcaData) -> BOOL;
+    unsafe {
+        let Ok(user32) = GetModuleHandleW(PCWSTR::from_raw(crate::wide("user32.dll").as_ptr())) else {
+            return;
+        };
+        let Some(far) = GetProcAddress(user32, windows::core::PCSTR::from_raw(b"SetWindowCompositionAttribute\0".as_ptr())) else {
+            return;
+        };
+        let f: SetWindowCompositionAttributeFn = std::mem::transmute(far);
+        let a = crate::backdrop::adjust_alpha(((tint_abgr >> 24) & 0xFF) as f32 / 255.0);
+        let tint = (tint_abgr & 0x00FF_FFFF)
+            | (((a.clamp(0.0, 1.0) * 255.0).round() as u32) << 24);
+        let mut ap = AccentPolicy { state: 4, flags: 0, gradient: tint, anim: 0 };
+        let mut d = WcaData { attr: 19, data: &mut ap as *mut AccentPolicy as *mut std::ffi::c_void, size: std::mem::size_of::<AccentPolicy>() };
+        let _ = f(h, &mut d);
+    }
+}
+
+/// Accent colour table from `ui::Accent` / `ui::StyleIcon` (`ui.cpp`):
+/// setting `destaque` → 0xRRGGBB (default azul `0x007AFF`).
+fn accent_rgb() -> (f32, f32, f32) {
+    let d = crate::shell::setting("destaque", "azul");
+    let c: u32 = match d.as_str() {
+        "roxo" => 0x953D96,
+        "rosa" => 0xF74F9E,
+        "vermelho" => 0xE0383E,
+        "laranja" => 0xF7821B,
+        "amarelo" => 0xFCB827,
+        "verde" => 0x62BA46,
+        "grafite" => 0x8C8C8C,
+        "lavanda" => 0x98A8D9,
+        _ => 0x007AFF,
+    };
+    (
+        ((c >> 16) & 255) as f32 / 255.0,
+        ((c >> 8) & 255) as f32 / 255.0,
+        (c & 255) as f32 / 255.0,
+    )
 }
 
 /// `ui::IconStyle()` — icon-pack style name.
-/// Stub: the settings key for the icon style was not recoverable in this pass.
+///
+/// Port of `ui::IconStyle` (`ui.cpp`): liquid glass off → `padrao`;
+/// otherwise setting `estilo_icones` (default `padrao`), with
+/// `escuro` falling back to `padrao` in light mode when
+/// `estilo_escuro_auto` is on.
 pub fn icon_style() -> String {
-    unimplemented!("Win32: ui::IconStyle (icon-pack settings key)")
+    if !crate::liquid::on() {
+        return "padrao".to_string();
+    }
+    let st = crate::shell::setting("estilo_icones", "padrao");
+    if st == "escuro" && crate::shell::setting("estilo_escuro_auto", "0") == "1" && !dark() {
+        return "padrao".to_string();
+    }
+    st
 }
 
 /// `ui::IconStyleKey()` — settings key for the icon style.
+///
+/// Port of `ui::IconStyleKey` (`ui.cpp`): `padrao` alone, otherwise
+/// `style/destaque/e` (dark) or `style/destaque/c` (light).
 pub fn icon_style_key() -> String {
-    unimplemented!("Win32: ui::IconStyleKey (icon-pack settings key)")
+    let st = icon_style();
+    if st == "padrao" {
+        st
+    } else {
+        format!("{}/{}/{}", st, crate::shell::setting("destaque", "azul"), if dark() { "e" } else { "c" })
+    }
 }
 
 /// `ui::Accent()` — system accent colour.
@@ -685,9 +844,321 @@ pub fn accent() -> D2D1_COLOR_F {
 }
 
 /// `ui::StyleIcon(w, h, bgra, style)` — restyle an icon's pixels.
-/// Stub: the icon-pack restyle rules were not recoverable in this pass.
-pub fn style_icon(_w: u32, _h: u32, _bgra: &mut [u8], _style: &str) {
-    unimplemented!("Direct2D: ui::StyleIcon (icon-pack restyle)")
+///
+/// Direct port of `ui::StyleIcon` + `GlassIcon` (`ui.cpp`): the
+/// `transparente` / `tingido` styles run the glass pixel shader
+/// (distance transform from the alpha edge, luminance / colour-distance
+/// maps, dark and light branches); `escuro` darkens light
+/// backgrounds; `padrao` leaves the pixels untouched. (The
+/// `transparente` / `tingido` cases inside the per-pixel loop are
+/// unreachable in the C++ too — those styles return via `GlassIcon`.)
+pub fn style_icon(w: u32, h: u32, bgra: &mut [u8], style: &str) {
+    if style == "padrao" || style.is_empty() || (bgra.len() as u64) < w as u64 * h as u64 * 4 {
+        return;
+    }
+    let (tr, tg, tb) = accent_rgb();
+    let dark = dark();
+    if style == "transparente" || style == "tingido" {
+        glass_icon(w, h, bgra, style == "tingido", tr, tg, tb, dark);
+        return;
+    }
+    let w = w as usize;
+    let h = h as usize;
+    let mut light_bg = false;
+    if style == "escuro" {
+        let mut sum = 0.0f64;
+        let mut n = 0i32;
+        let at = |x: usize, y: usize, sum: &mut f64, n: &mut i32| {
+            let q = &bgra[(y * w + x) * 4..(y * w + x) * 4 + 4];
+            if q[3] < 200 {
+                return;
+            }
+            *sum += (0.2126 * q[2] as f64 + 0.7152 * q[1] as f64 + 0.0722 * q[0] as f64) / q[3] as f64;
+            *n += 1;
+        };
+        let m = (w * 12 / 100).max(2);
+        let mut k = m;
+        while k + m < w {
+            at(k, m, &mut sum, &mut n);
+            at(k, h - 1 - m, &mut sum, &mut n);
+            k += 1;
+        }
+        let mut k = m;
+        while k + m < h {
+            at(m, k, &mut sum, &mut n);
+            at(w - 1 - m, k, &mut sum, &mut n);
+            k += 1;
+        }
+        light_bg = n > 0 && sum / n as f64 > 0.6;
+    }
+    for i in 0..w * h {
+        let p = &mut bgra[i * 4..i * 4 + 4];
+        let a = p[3] as f32 / 255.0;
+        if a <= 0.0 {
+            continue;
+        }
+        let b = p[0] as f32 / 255.0 / a;
+        let g = p[1] as f32 / 255.0 / a;
+        let r = p[2] as f32 / 255.0 / a;
+        let l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        let mx = r.max(g).max(b);
+        let mn = r.min(g).min(b);
+        let sat = if mx > 0.0 { (mx - mn) / mx } else { 0.0 };
+        let (mut nr, mut ng, mut nb, na) = (r, g, b, a);
+        if style == "escuro" {
+            if !light_bg {
+                continue;
+            }
+            let bg = ((l - 0.62) / 0.3).clamp(0.0, 1.0) * (1.0 - sat / 0.3).clamp(0.0, 1.0);
+            let d = 0.13 + 0.10 * (1.0 - l);
+            nr = r + (d - r) * bg;
+            ng = g + (d - g) * bg;
+            nb = b + (d - b) * bg;
+        }
+        p[0] = (nb.clamp(0.0, 1.0) * na * 255.0).round() as u8;
+        p[1] = (ng.clamp(0.0, 1.0) * na * 255.0).round() as u8;
+        p[2] = (nr.clamp(0.0, 1.0) * na * 255.0).round() as u8;
+        p[3] = (na * 255.0).round() as u8;
+    }
+}
+
+/// `GlassIcon` (`ui.cpp`) — the liquid-glass pixel shader for icon
+/// PNGs: averages the border colour, builds a distance transform from
+/// the alpha edge (two chamfer passes), luminance / colour-distance
+/// maps, then repaints every pixel (dark branch: near-black glass;
+/// light branch: white glass with rim + shadow).
+#[allow(clippy::too_many_arguments)]
+fn glass_icon(w: u32, h: u32, px: &mut [u8], tinted: bool, tr: f32, tg: f32, tb: f32, dark: bool) {
+    let w = w as usize;
+    let h = h as usize;
+    let n_px = w * h;
+    let (mut sr, mut sg, mut sb) = (0.0f64, 0.0f64, 0.0f64);
+    let mut n = 0i32;
+    let at = |x: usize, y: usize, sr: &mut f64, sg: &mut f64, sb: &mut f64, n: &mut i32| {
+        let q = &px[(y * w + x) * 4..(y * w + x) * 4 + 4];
+        if q[3] < 200 {
+            return;
+        }
+        let a = q[3] as f64 / 255.0;
+        *sb += q[0] as f64 / 255.0 / a;
+        *sg += q[1] as f64 / 255.0 / a;
+        *sr += q[2] as f64 / 255.0 / a;
+        *n += 1;
+    };
+    let m = (w * 14 / 100).max(2);
+    let mut k = m;
+    while k + m < w {
+        at(k, m, &mut sr, &mut sg, &mut sb, &mut n);
+        at(k, h - 1 - m, &mut sr, &mut sg, &mut sb, &mut n);
+        k += 1;
+    }
+    let mut k = m;
+    while k + m < h {
+        at(m, k, &mut sr, &mut sg, &mut sb, &mut n);
+        at(w - 1 - m, k, &mut sr, &mut sg, &mut sb, &mut n);
+        k += 1;
+    }
+    let (br_, bg_, bb_) = if n > 0 { (sr / n as f64, sg / n as f64, sb / n as f64) } else { (1.0, 1.0, 1.0) };
+    let bg_l = 0.2126 * br_ + 0.7152 * bg_ + 0.0722 * bb_;
+    const INF: f32 = 1e9;
+    let mut dist = vec![0.0f32; n_px];
+    for i in 0..n_px {
+        dist[i] = if px[i * 4 + 3] >= 128 { INF } else { 0.0 };
+    }
+    // Forward chamfer pass.
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            let mut d = dist[i];
+            if d == 0.0 {
+                continue;
+            }
+            if x > 0 {
+                d = d.min(dist[y * w + x - 1] + 1.0);
+            }
+            if y > 0 {
+                d = d.min(dist[(y - 1) * w + x] + 1.0);
+            }
+            if x > 0 && y > 0 {
+                d = d.min(dist[(y - 1) * w + x - 1] + 1.4142);
+            }
+            if x + 1 < w && y > 0 {
+                d = d.min(dist[(y - 1) * w + x + 1] + 1.4142);
+            }
+            if x == 0 || y == 0 || x + 1 == w {
+                d = d.min(1.0);
+            }
+            dist[i] = d;
+        }
+    }
+    // Backward chamfer pass.
+    for y in (0..h).rev() {
+        for x in (0..w).rev() {
+            let i = y * w + x;
+            let mut d = dist[i];
+            if d == 0.0 {
+                continue;
+            }
+            if x + 1 < w {
+                d = d.min(dist[y * w + x + 1] + 1.0);
+            }
+            if y + 1 < h {
+                d = d.min(dist[(y + 1) * w + x] + 1.0);
+            }
+            if x + 1 < w && y + 1 < h {
+                d = d.min(dist[(y + 1) * w + x + 1] + 1.4142);
+            }
+            if x > 0 && y + 1 < h {
+                d = d.min(dist[(y + 1) * w + x - 1] + 1.4142);
+            }
+            if y + 1 == h || x == 0 {
+                d = d.min(1.0);
+            }
+            dist[i] = d;
+        }
+    }
+    let s = w as f32 / 128.0;
+    let (cx, cy) = (w as f32 / 2.0, h as f32 / 2.0);
+    let body_a = if tinted { if dark { 0.30 } else { 0.36 } } else if dark { 0.10 } else { 0.16 };
+    let (b_r, b_g, b_b) = if tinted { (tr, tg, tb) } else { (1.0, 1.0, 1.0) };
+    let mut fm = vec![0.0f32; n_px];
+    let mut lm = vec![0.0f32; n_px];
+    for i in 0..n_px {
+        let p = &px[i * 4..i * 4 + 4];
+        let a = p[3] as f32 / 255.0;
+        if a <= 0.004 {
+            continue;
+        }
+        let b = p[0] as f32 / 255.0 / a;
+        let g = p[1] as f32 / 255.0 / a;
+        let r = p[2] as f32 / 255.0 / a;
+        lm[i] = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        let dc = ((r - br_ as f32).powi(2) + (g - bg_ as f32).powi(2) + (b - bb_ as f32).powi(2)).sqrt();
+        fm[i] = ((dc - 0.10) / 0.30).clamp(0.0, 1.0);
+        if tinted && bg_l < 0.62 {
+            fm[i] = fm[i].max(((lm[i] - 0.62) / 0.22).clamp(0.0, 1.0));
+        }
+    }
+    if dark {
+        for i in 0..n_px {
+            let p = &mut px[i * 4..i * 4 + 4];
+            let a = p[3] as f32 / 255.0;
+            if a <= 0.004 {
+                continue;
+            }
+            if dist[i] == 0.0 {
+                let k = if a > 0.25 { a * 0.35 } else { 0.0 };
+                let v = (k * 0.8 * 255.0).round() as u8;
+                p[0] = v;
+                p[1] = v;
+                p[2] = v;
+                p[3] = (k * 255.0).round() as u8;
+                continue;
+            }
+            let (x, y) = (i % w, i / w);
+            let yy = y as f32 / h as f32;
+            let (l, f, d) = (lm[i], fm[i], dist[i]);
+            let (mut o_r, mut o_g, mut o_b, mut oa) = (0.06f32, 0.06f32, 0.065f32, 0.24f32);
+            if tinted {
+                o_r = tr * 0.30;
+                o_g = tg * 0.30;
+                o_b = tb * 0.30;
+                oa = 0.62;
+            }
+            let top = 0.015 * (1.0 - yy / 0.45).clamp(0.0, 1.0);
+            o_r += (1.0 - o_r) * top;
+            o_g += (1.0 - o_g) * top;
+            o_b += (1.0 - o_b) * top;
+            let grad = 0.93 - 0.27 * yy;
+            let gv = (grad * (0.58 + 0.48 * l)).clamp(0.30, 0.97);
+            let (mut g_r, mut g_g, mut g_b) = (gv, gv, (gv + 0.01).min(1.0));
+            if tinted {
+                g_r = gv * (0.62 + 0.38 * tr);
+                g_g = gv * (0.62 + 0.38 * tg);
+                g_b = gv * (0.62 + 0.38 * tb);
+            }
+            o_r += (g_r - o_r) * f;
+            o_g += (g_g - o_g) * f;
+            o_b += (g_b - o_b) * f;
+            oa += (0.96 - oa) * f;
+            let (mut nx, mut ny) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
+            let nl = (nx * nx + ny * ny).sqrt();
+            if nl > 0.0 {
+                nx /= nl;
+                ny /= nl;
+            }
+            let key = (-(nx + ny) * 0.70711).max(0.0);
+            let mut rim = if d <= 1.2 * s { 0.22 + 0.22 * key } else { 0.0 };
+            rim += (-((d - 1.0).max(0.0)) / (1.0 * s)).exp() * 0.10 * key;
+            rim = rim.clamp(0.0, 0.5);
+            o_r += (0.85 - o_r) * rim;
+            o_g += (0.85 - o_g) * rim;
+            o_b += (0.87 - o_b) * rim;
+            oa += (1.0 - oa) * rim * 0.6;
+            oa = oa.clamp(0.0, 1.0) * a;
+            p[0] = (o_b.clamp(0.0, 1.0) * oa * 255.0).round() as u8;
+            p[1] = (o_g.clamp(0.0, 1.0) * oa * 255.0).round() as u8;
+            p[2] = (o_r.clamp(0.0, 1.0) * oa * 255.0).round() as u8;
+            p[3] = (oa * 255.0).round() as u8;
+        }
+        return;
+    }
+    // Light branch.
+    let sh = (2.0f32 * s).round() as i32;
+    let sh = sh.max(1) as usize;
+    for i in 0..n_px {
+        let p = &mut px[i * 4..i * 4 + 4];
+        let a = p[3] as f32 / 255.0;
+        if a <= 0.004 {
+            continue;
+        }
+        if dist[i] == 0.0 {
+            let k = if a > 0.25 { a * 0.6 } else { 0.0 };
+            let v = (k * 255.0).round() as u8;
+            p[0] = v;
+            p[1] = v;
+            p[2] = v;
+            p[3] = v;
+            continue;
+        }
+        let (l, f) = (lm[i], fm[i]);
+        let (x, y) = (i % w, i / w);
+        let shadow = if y >= sh { fm[i - sh * w] * (1.0 - f) } else { 0.0 };
+        let d = dist[i];
+        let (mut nx, mut ny) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
+        let nl = (nx * nx + ny * ny).sqrt();
+        if nl > 0.0 {
+            nx /= nl;
+            ny /= nl;
+        }
+        let key = (-(nx + ny) * 0.70711).max(0.0);
+        let fill = ((nx + ny) * 0.70711).max(0.0) * 0.5;
+        let edge = (-((d - 1.0).max(0.0)) / (2.2 * s)).exp();
+        let rim = ((if d <= 1.3 * s { 0.70 } else { 0.0 }) + edge * (0.30 + 0.70 * (key + fill).powf(1.5))).clamp(0.0, 1.0);
+        let yy = y as f32 / h as f32;
+        let top = 0.16 * (1.0 - yy / 0.55).clamp(0.0, 1.0);
+        let mut oa = body_a + top;
+        let (mut o_r, mut o_g, mut o_b) = (b_r, b_g, b_b);
+        o_r *= 1.0 - 0.55 * shadow;
+        o_g *= 1.0 - 0.55 * shadow;
+        o_b *= 1.0 - 0.55 * shadow;
+        oa += 0.16 * shadow;
+        let gv = (0.92 + 0.16 * (l - 0.5)).clamp(0.0, 1.0);
+        let ga = if tinted { 1.0 } else if dark { 0.92 } else { 0.96 };
+        o_r += (gv - o_r) * f;
+        o_g += (gv - o_g) * f;
+        o_b += (gv - o_b) * f;
+        oa += (ga - oa) * f;
+        o_r += (1.0 - o_r) * rim;
+        o_g += (1.0 - o_g) * rim;
+        o_b += (1.0 - o_b) * rim;
+        oa += (1.0 - oa) * rim * 0.9;
+        oa = oa.clamp(0.0, 1.0) * a;
+        p[0] = (o_b.clamp(0.0, 1.0) * oa * 255.0).round() as u8;
+        p[1] = (o_g.clamp(0.0, 1.0) * oa * 255.0).round() as u8;
+        p[2] = (o_r.clamp(0.0, 1.0) * oa * 255.0).round() as u8;
+        p[3] = (oa * 255.0).round() as u8;
+    }
 }
 
 // ---- image helpers ---------------------------------------------------------
@@ -897,21 +1368,161 @@ pub fn file_image(path: &str, px: i32, w: &mut u32, h: &mut u32, bgra: &mut Vec<
 }
 
 /// `ui::PackIcon(name)` — path of a packed icon.
-/// Stub: the icon-pack layout was not recoverable in this pass.
-pub fn pack_icon(_name: &str) -> String {
-    unimplemented!("Win32: ui::PackIcon (icon-pack layout)")
+///
+/// Port of `ui::PackIcon` (`ui.cpp`): root = parent of the shell dir
+/// + `\icones`; tried in order — `leopard\`, `extra\`,
+/// `goldengate\` (Golden theme), `tahoe\` (liquid glass), then the
+/// `icones` setting (default `sequoia\`); `""` when nothing exists.
+pub fn pack_icon(name: &str) -> String {
+    let dir = crate::shell::dir();
+    let root = match dir.rfind('\\') {
+        Some(i) => format!("{}\\icones", &dir[..i]),
+        None => format!("{dir}\\icones"),
+    };
+    let exists = |p: &str| -> bool {
+        let w = crate::wide(p);
+        unsafe { GetFileAttributesW(PCWSTR::from_raw(w.as_ptr())) != INVALID_FILE_ATTRIBUTES }
+    };
+    if crate::liquid::leopard() {
+        let g = format!("{root}\\leopard\\{name}.png");
+        if exists(&g) {
+            return g;
+        }
+    }
+    let extra = format!("{root}\\extra\\{name}.png");
+    if exists(&extra) {
+        return extra;
+    }
+    if crate::liquid::golden() {
+        let g = format!("{root}\\goldengate\\{name}.png");
+        if exists(&g) {
+            return g;
+        }
+    }
+    if crate::liquid::on() {
+        let t = format!("{root}\\tahoe\\{name}.png");
+        if exists(&t) {
+            return t;
+        }
+    }
+    let mut dir = crate::shell::setting("icones", "");
+    if dir.is_empty() {
+        dir = format!("{root}\\sequoia");
+    }
+    let p = format!("{dir}\\{name}.png");
+    if exists(&p) {
+        p
+    } else {
+        String::new()
+    }
 }
 
 /// `ui::DrawFolder(rt, box, glyph)` — Direct2D folder glyph.
-/// Stub: Direct2D paint.
-pub fn draw_folder(_rt: &ID2D1RenderTarget, _box: D2D_RECT_F, _glyph: char) {
-    unimplemented!("Direct2D: ui::DrawFolder")
+///
+/// Direct port of `ui::DrawFolder` (`ui.cpp`): tab + body in blue,
+/// a vertical gradient front, a top highlight line and the centred
+/// icon-font glyph.
+pub fn draw_folder(rt: &ID2D1RenderTarget, bx: D2D_RECT_F, glyph: char) {
+    let s = bx.right - bx.left;
+    let (x0, y0) = (bx.left, bx.top);
+    let r = |a: f32, b: f32, c: f32, d: f32| D2D_RECT_F { left: x0 + a * s, top: y0 + b * s, right: x0 + c * s, bottom: y0 + d * s };
+    let rad = 0.06 * s;
+    unsafe {
+        let Ok(br) = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.06, g: 0.49, b: 0.78, a: 1.0 }, None) else {
+            return;
+        };
+        rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r(0.03, 0.08, 0.38, 0.20), radiusX: 0.035 * s, radiusY: 0.035 * s }, &br);
+        rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r(0.03, 0.13, 0.97, 0.90), radiusX: rad, radiusY: rad }, &br);
+        let front = r(0.03, 0.19, 0.97, 0.90);
+        let stops = [
+            D2D1_GRADIENT_STOP { position: 0.0, color: D2D1_COLOR_F { r: 0.32, g: 0.78, b: 0.98, a: 1.0 } },
+            D2D1_GRADIENT_STOP { position: 1.0, color: D2D1_COLOR_F { r: 0.14, g: 0.63, b: 0.87, a: 1.0 } },
+        ];
+        if let Ok(sc) = rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) {
+            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: D2D_POINT_2F { x: 0.0, y: front.top },
+                endPoint: D2D_POINT_2F { x: 0.0, y: front.bottom },
+            };
+            if let Ok(lg) = rt.CreateLinearGradientBrush(&props, None, &sc) {
+                rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: front, radiusX: rad, radiusY: rad }, &lg);
+            }
+        }
+        br.SetColor(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.28 });
+        let _ = rt.DrawLine(
+            D2D_POINT_2F { x: front.left + rad, y: front.top + 0.6 },
+            D2D_POINT_2F { x: front.right - rad, y: front.top + 0.6 },
+            &br,
+            1.0,
+            None,
+        );
+        if glyph != '\0' {
+            if let Some(tf) = format((0.40 * s).round(), DWRITE_FONT_WEIGHT_NORMAL, true, DWRITE_TEXT_ALIGNMENT_CENTER) {
+                let er = r(0.03, 0.25, 0.97, 0.86);
+                br.SetColor(&D2D1_COLOR_F { r: 0.05, g: 0.42, b: 0.72, a: 0.9 });
+                let mut buf = [0u16; 2];
+                let units = glyph.encode_utf16(&mut buf);
+                let _ = rt.DrawText(units, &tf, &er, &br, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+            }
+        }
+    }
 }
 
 /// `ui::DrawTrash(rt, box, full)` — Direct2D trash glyph.
-/// Stub: Direct2D paint.
-pub fn draw_trash(_rt: &ID2D1RenderTarget, _box: D2D_RECT_F, _full: bool) {
-    unimplemented!("Direct2D: ui::DrawTrash")
+///
+/// Direct port of `ui::DrawTrash` (`ui.cpp`): a tapered can built
+/// from a path geometry, slats, a rim bar, and (when `full`) two
+/// crumpled-paper ellipses on top.
+pub fn draw_trash(rt: &ID2D1RenderTarget, bx: D2D_RECT_F, full: bool) {
+    let s = bx.right - bx.left;
+    let cx = (bx.left + bx.right) / 2.0;
+    let top = bx.top + 0.14 * s;
+    let bottom = bx.bottom - 0.04 * s;
+    let wt = 0.62 * s;
+    let wb = 0.50 * s;
+    unsafe {
+        let Ok(factory) = rt.GetFactory() else { return };
+        let Ok(g) = factory.CreatePathGeometry() else { return };
+        let Ok(sk) = g.Open() else { return };
+        sk.BeginFigure(D2D_POINT_2F { x: cx - wt / 2.0, y: top }, D2D1_FIGURE_BEGIN_FILLED);
+        sk.AddLine(D2D_POINT_2F { x: cx + wt / 2.0, y: top });
+        sk.AddLine(D2D_POINT_2F { x: cx + wb / 2.0, y: bottom });
+        sk.AddLine(D2D_POINT_2F { x: cx - wb / 2.0, y: bottom });
+        sk.EndFigure(D2D1_FIGURE_END_CLOSED);
+        let _ = sk.Close();
+        let Ok(geo) = g.cast::<windows::Win32::Graphics::Direct2D::ID2D1Geometry>() else { return };
+        let Ok(br) = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.86, g: 0.88, b: 0.90, a: 0.55 }, None) else {
+            return;
+        };
+        if full {
+            br.SetColor(&D2D1_COLOR_F { r: 0.97, g: 0.97, b: 0.96, a: 1.0 });
+            rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx - 0.10 * s, y: top + 0.02 * s }, radiusX: 0.15 * s, radiusY: 0.10 * s }, &br);
+            br.SetColor(&D2D1_COLOR_F { r: 0.90, g: 0.92, b: 0.95, a: 1.0 });
+            rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx + 0.10 * s, y: top + 0.04 * s }, radiusX: 0.14 * s, radiusY: 0.09 * s }, &br);
+            br.SetColor(&D2D1_COLOR_F { r: 0.86, g: 0.88, b: 0.90, a: 0.55 });
+        }
+        let _ = rt.FillGeometry(&geo, &br, None);
+        br.SetColor(&D2D1_COLOR_F { r: 0.55, g: 0.58, b: 0.62, a: 0.85 });
+        for k in 1..7 {
+            let t = k as f32 / 7.0;
+            let _ = rt.DrawLine(
+                D2D_POINT_2F { x: cx - wt / 2.0 + wt * t, y: top + 0.06 * s },
+                D2D_POINT_2F { x: cx - wb / 2.0 + wb * t, y: bottom - 0.02 * s },
+                &br,
+                (0.8f32).max(0.012 * s),
+                None,
+            );
+        }
+        let _ = rt.DrawGeometry(&geo, &br, (1.0f32).max(0.02 * s), None);
+        br.SetColor(&D2D1_COLOR_F { r: 0.78, g: 0.80, b: 0.83, a: 1.0 });
+        rt.FillRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F { left: cx - wt / 2.0 - 0.03 * s, top: top - 0.035 * s, right: cx + wt / 2.0 + 0.03 * s, bottom: top + 0.035 * s },
+                radiusX: 0.03 * s,
+                radiusY: 0.03 * s,
+            },
+            &br,
+        );
+    }
 }
 
 /// Unused-import guard.

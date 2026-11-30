@@ -3,9 +3,9 @@
 //! Jump-list tasks are read from the `.customDestinations-ms` files,
 //! recents from `IApplicationDocumentLists` (with Ableton / FL Studio /
 //! Cubase special cases and a `Recent\*.lnk` fallback), and the media
-//! session via WinRT `GlobalSystemMediaTransportControlsSessionManager`
-//! (stubbed — WinRT). `Tasks`/`Recent` run on a worker thread with a
-//! 300 ms deadline, exactly as the C++ `ComPrazo`.
+//! session via WinRT `GlobalSystemMediaTransportControlsSessionManager`.
+//! `Tasks`/`Recent` run on a worker thread with a 300 ms deadline,
+//! exactly as the C++ `ComPrazo`.
 
 use crate::{from_wide, log_line, wide};
 use std::collections::HashMap;
@@ -742,16 +742,113 @@ pub fn run(it: &Item) {
     log_line(&format!("atalhos: \"{}\" ({} {})", it.title, it.path, it.args));
 }
 
-/// `atalhos::MediaOf(exe, aumid)` — the media session (stub: WinRT
-/// `GlobalSystemMediaTransportControlsSessionManager`).
-pub fn media_of(_exe_path: &str, _aumid: &str) -> Media {
-    unimplemented!("WinRT: atalhos::MediaOf (GlobalSystemMediaTransportControlsSessionManager)")
+/// `atalhos::MediaOf(exe, aumid)` — the media session.
+///
+/// Port of `MediaOf` (`atalhos.cpp`): a worker thread (MTA) requests
+/// the `GlobalSystemMediaTransportControlsSessionManager`, finds the
+/// session whose `SourceAppUserModelId` matches `aumid` or contains
+/// the exe basename, and reads playback info + media properties,
+/// with an 800 ms deadline — `{}` when nothing answers in time.
+pub fn media_of(exe_path: &str, aumid: &str) -> Media {
+    if exe_path.is_empty() && aumid.is_empty() {
+        return Media::default();
+    }
+    let exe_path = exe_path.to_string();
+    let aumid = aumid.to_string();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let hr = unsafe { CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
+        let m = session_media(&exe_path, &aumid);
+        if hr.is_ok() {
+            unsafe { CoUninitialize() };
+        }
+        let _ = tx.send(m);
+    });
+    match rx.recv_timeout(std::time::Duration::from_millis(800)) {
+        Ok(m) => m,
+        Err(_) => {
+            log_line("atalhos: controles de mídia não responderam em 800 ms (menu sem eles)");
+            Media::default()
+        }
+    }
 }
 
-/// `atalhos::MediaCommand(exe, aumid, cmd)` — send a media command
-/// (stub: WinRT).
-pub fn media_command(_exe_path: &str, _aumid: &str, _cmd: i32) {
-    unimplemented!("WinRT: atalhos::MediaCommand (GlobalSystemMediaTransportControlsSessionManager)")
+fn session_of(exe_path: &str, aumid: &str) -> Option<windows::Media::Control::GlobalSystemMediaTransportControlsSession> {
+    use windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager;
+    let mut base = exe_path.rsplit(['\\', '/']).next().unwrap_or(exe_path).to_lowercase();
+    if base.len() > 4 {
+        base.truncate(base.len() - 4);
+    }
+    let mgr = GlobalSystemMediaTransportControlsSessionManager::RequestAsync().ok()?.get().ok()?;
+    let sessions = mgr.GetSessions().ok()?;
+    let n = sessions.Size().ok()?;
+    for i in 0..n {
+        let Ok(s) = sessions.GetAt(i) else { continue };
+        let Ok(src) = s.SourceAppUserModelId() else { continue };
+        let src = src.to_string().to_lowercase();
+        if (!aumid.is_empty() && src == aumid.to_lowercase()) || (!base.is_empty() && src.contains(&base)) {
+            return Some(s);
+        }
+    }
+    None
+}
+
+fn session_media(exe_path: &str, aumid: &str) -> Media {
+    use windows::Media::Control::GlobalSystemMediaTransportControlsSessionPlaybackStatus;
+    let Some(s) = session_of(exe_path, aumid) else {
+        return Media::default();
+    };
+    let mut m = Media { has: true, ..Default::default() };
+    if let Ok(info) = s.GetPlaybackInfo() {
+        if let Ok(st) = info.PlaybackStatus() {
+            m.playing = st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
+        }
+        if let Ok(c) = info.Controls() {
+            m.can_next = c.IsNextEnabled().unwrap_or(false);
+            m.can_prev = c.IsPreviousEnabled().unwrap_or(false);
+        }
+    }
+    if let Ok(p) = s.TryGetMediaPropertiesAsync().and_then(|op| op.get()) {
+        m.title = p.Title().map(|t| t.to_string()).unwrap_or_default();
+        m.artist = p.Artist().map(|t| t.to_string()).unwrap_or_default();
+    }
+    m
+}
+
+/// `atalhos::MediaCommand(exe, aumid, cmd)` — send a media command.
+///
+/// Port of `MediaCommand` (`atalhos.cpp`): a detached thread finds
+/// the session (or the current session when no exe/aumid is given)
+/// and toggles (0), skips next (1), skips previous (2) or stops
+/// (anything else).
+pub fn media_command(exe_path: &str, aumid: &str, cmd: i32) {
+    let exe_path = exe_path.to_string();
+    let aumid = aumid.to_string();
+    std::thread::spawn(move || {
+        use windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager;
+        let hr = unsafe { CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
+        let s = if exe_path.is_empty() && aumid.is_empty() {
+            GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
+                .ok()
+                .and_then(|op| op.get().ok())
+                .and_then(|mgr| mgr.GetCurrentSession().ok())
+        } else {
+            session_of(&exe_path, &aumid)
+        };
+        if let Some(s) = s {
+            let _ = match cmd {
+                0 => s.TryTogglePlayPauseAsync().and_then(|op| op.get()),
+                1 => s.TrySkipNextAsync().and_then(|op| op.get()),
+                2 => s.TrySkipPreviousAsync().and_then(|op| op.get()),
+                _ => s.TryStopAsync().and_then(|op| op.get()),
+            };
+        } else {
+            log_line(&format!("mídia: nenhuma sessão de mídia para o comando {cmd}"));
+        }
+        if hr.is_ok() {
+            unsafe { CoUninitialize() };
+        }
+    });
 }
 
 fn com_prazo<F>(ler: F) -> Vec<Item>

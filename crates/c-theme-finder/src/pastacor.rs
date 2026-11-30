@@ -1,17 +1,33 @@
 //! Port of `src/finder/pastacor.cpp` (`pastacor` namespace in
 //! `pastacor.h`).
 //!
-//! Folder colours: the map file, the HSL tint and the `.ico` writer
-//! are ported; the Direct2D drawing (`Draw`/`DrawInfo`/`DrawColor`)
-//! is stubbed.
+//! Folder colours: the map file, the HSL tint, the `.ico` writer
+//! and the Direct2D drawing (`Draw`/`DrawInfo`/`DrawColor`) are
+//! ported.
 
-use crate::{appdata_shell, log_line};
+use crate::{appdata_shell, log_line, wide};
+use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
-use windows::Win32::Foundation::HWND;
-use windows::Win32::Graphics::Direct2D::ID2D1DeviceContext;
-// In windows 0.58 the `D2D1_*` Common types live in
-// `Direct2D::Common` (`D2D1_RECT_F` is `D2D_RECT_F` there).
-use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F as D2D1_RECT_F;
+use windows::Win32::Foundation::{GENERIC_READ, HWND};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+    ID2D1Bitmap, ID2D1DeviceContext, ID2D1RenderTarget,
+};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F as D2D1_RECT_F, D2D_SIZE_U,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL,
+    DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_MEASURING_MODE_NATURAL,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Imaging::{
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory, WICBitmapDitherTypeNone,
+    WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
+};
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+use windows::core::{Interface, PCWSTR};
 use windows::Win32::UI::Shell::{
     SHChangeNotify, SHGetSetFolderCustomSettings, FCS_FORCEWRITE, FCSM_ICONFILE, SHCNE_UPDATEITEM,
     SHCNF_PATHW, SHFOLDERCUSTOMSETTINGS,
@@ -113,22 +129,56 @@ pub fn emojis() -> Vec<&'static str> {
 
 /// `pastacor::Tint(bgra, color)` — recolour BGRA pixels by HSL shift
 /// towards `color` (COLORREF).
+///
+/// Exact port of `Tint` (`pastacor.cpp`): the pixels are
+/// premultiplied, so each channel is divided by alpha first;
+/// near-grey pixels (`S < 0.12`) are left alone; the target
+/// saturation is scaled by the pixel's own saturation and the
+/// lightness is nudged towards the target's lightness.
 pub fn tint(bgra: &mut [u8], color: u32) {
     let (tr, tg, tb) = (
         (color & 0xFF) as f32 / 255.0,
         ((color >> 8) & 0xFF) as f32 / 255.0,
         ((color >> 16) & 0xFF) as f32 / 255.0,
     );
-    let (th, _ts, _tl) = rgb_to_hsl(tr, tg, tb);
+    let (th, ts, tl) = rgb_to_hsl(tr, tg, tb);
+    let gray = ts < 0.05;
+    let hue = |p: f32, q: f32, mut t: f32| {
+        if t < 0.0 {
+            t += 1.0;
+        }
+        if t > 1.0 {
+            t -= 1.0;
+        }
+        if t < 1.0 / 6.0 {
+            p + (q - p) * 6.0 * t
+        } else if t < 0.5 {
+            q
+        } else if t < 2.0 / 3.0 {
+            p + (q - p) * (2.0 / 3.0 - t) * 6.0
+        } else {
+            p
+        }
+    };
     for px in bgra.chunks_exact_mut(4) {
-        let (r, g, b) = (px[2] as f32 / 255.0, px[1] as f32 / 255.0, px[0] as f32 / 255.0);
+        let a = px[3] as f32 / 255.0;
+        if a <= 0.0 {
+            continue;
+        }
+        let (r, g, b) = (px[2] as f32 / 255.0 / a, px[1] as f32 / 255.0 / a, px[0] as f32 / 255.0 / a);
         let (h, s, l) = rgb_to_hsl(r, g, b);
-        // Keep the pixel's saturation/lightness, take the target hue.
-        let (nr, ng, nb) = hsl_to_rgb(th, s, l);
+        if s < 0.12 {
+            continue;
+        }
         let _ = h;
-        px[2] = (nr * 255.0).round() as u8;
-        px[1] = (ng * 255.0).round() as u8;
-        px[0] = (nb * 255.0).round() as u8;
+        let s2 = if gray { 0.04 } else { (ts * (0.6 + s * 0.5)).min(1.0) };
+        let l2 = (l + (tl - 0.55) * 0.35).clamp(0.0, 1.0);
+        let q = if l2 < 0.5 { l2 * (1.0 + s2) } else { l2 + s2 - l2 * s2 };
+        let p = 2.0 * l2 - q;
+        let (nr, ng, nb) = (hue(p, q, th + 1.0 / 3.0), hue(p, q, th), hue(p, q, th - 1.0 / 3.0));
+        px[2] = (nr.clamp(0.0, 1.0) * a * 255.0).round() as u8;
+        px[1] = (ng.clamp(0.0, 1.0) * a * 255.0).round() as u8;
+        px[0] = (nb.clamp(0.0, 1.0) * a * 255.0).round() as u8;
     }
 }
 
@@ -149,33 +199,6 @@ fn rgb_to_hsl(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
         (r - g) / d + 4.0
     };
     (h / 6.0, s, l)
-}
-
-fn hsl_to_rgb(h: f32, s: f32, l: f32) -> (f32, f32, f32) {
-    if s == 0.0 {
-        return (l, l, l);
-    }
-    let q = if l < 0.5 { l * (1.0 + s) } else { l + s - l * s };
-    let p = 2.0 * l - q;
-    let hue = |t: f32| {
-        let mut t = t;
-        if t < 0.0 {
-            t += 1.0;
-        }
-        if t > 1.0 {
-            t -= 1.0;
-        }
-        if t < 1.0 / 6.0 {
-            p + (q - p) * 6.0 * t
-        } else if t < 1.0 / 2.0 {
-            q
-        } else if t < 2.0 / 3.0 {
-            p + (q - p) * (2.0 / 3.0 - t) * 6.0
-        } else {
-            p
-        }
-    };
-    (hue(h + 1.0 / 3.0), hue(h), hue(h - 1.0 / 3.0))
 }
 
 /// `pastacor::WriteIco(path, png)` — write a 256×256 `.ico` file
@@ -236,22 +259,224 @@ pub fn apply_system_icon(path: &str, color: i32, tahoe: bool) {
     }
 }
 
-/// `pastacor::Draw(dc, path, box, tahoe)` — draw a tinted folder
-/// (stub: Direct2D).
-pub fn draw(_dc: &ID2D1DeviceContext, _path: &str, _box: D2D1_RECT_F, _tahoe: bool) -> bool {
-    unimplemented!("Direct2D: pastacor::Draw")
+/// `pastacor::Draw(dc, path, box, tahoe)` — draw a tinted folder.
+///
+/// Port of `Draw` (`pastacor.cpp`): looks the folder up in the
+/// colour map and draws it via `draw_info`; returns `false` when
+/// the folder has no colour entry.
+pub fn draw(dc: &ID2D1DeviceContext, path: &str, bx: D2D1_RECT_F, tahoe: bool) -> bool {
+    let mut info = Info::default();
+    if !get(path, &mut info) {
+        return false;
+    }
+    draw_info(dc, &info, bx, tahoe)
 }
 
 /// `pastacor::DrawInfo(dc, in, box, tahoe)` — draw a tinted folder
-/// from an `Info` (stub: Direct2D).
-pub fn draw_info(_dc: &ID2D1DeviceContext, _info: &Info, _box: D2D1_RECT_F, _tahoe: bool) -> bool {
-    unimplemented!("Direct2D: pastacor::DrawInfo")
+/// from an `Info`.
+///
+/// Port of `DrawInfo` (`pastacor.cpp`): the tinted `folder
+/// default.png` bitmap is cached per device context (key
+/// `t|<color>` / `s|<color>`), drawn with a 5% tahoe overscan, and
+/// the emoji (when set and the box is at least 14 px) is drawn with
+/// the colour emoji font in the `EmojiBox` area.
+pub fn draw_info(dc: &ID2D1DeviceContext, info: &Info, bx: D2D1_RECT_F, tahoe: bool) -> bool {
+    let bmp = tinted_bitmap(dc, info.color, tahoe);
+    let Some(bmp) = bmp else {
+        return false;
+    };
+    let s = bx.right - bx.left;
+    let g = if tahoe { s * 0.05 } else { 0.0 };
+    let dest = D2D1_RECT_F { left: bx.left - g, top: bx.top - g, right: bx.right + g, bottom: bx.bottom + g };
+    unsafe {
+        ID2D1RenderTarget::DrawBitmap(
+            dc,
+            &bmp,
+            Some(&dest),
+            1.0,
+            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+            None,
+        );
+    }
+    if !info.emoji.is_empty() && s >= 14.0 {
+        let sz = (s * 0.30).round() as i32;
+        let sz = sz.max(6);
+        if let Some(tf) = emoji_format(sz as f32) {
+            let rt: &ID2D1RenderTarget = dc;
+            if let Ok(br) = (unsafe { rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }, None) }) {
+                let u: Vec<u16> = info.emoji.encode_utf16().collect();
+                unsafe {
+                    let _ = dc.DrawText(
+                        &u,
+                        &tf,
+                        &emoji_box(bx),
+                        &br,
+                        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+            }
+        }
+    }
+    true
 }
 
 /// `pastacor::DrawColor(dc, color, box, tahoe)` — draw a tinted folder
-/// from a colour index (stub: Direct2D).
-pub fn draw_color(_dc: &ID2D1DeviceContext, _color: i32, _box: D2D1_RECT_F, _tahoe: bool) -> bool {
-    unimplemented!("Direct2D: pastacor::DrawColor")
+/// from a colour index.
+///
+/// Port of `DrawColor` (`pastacor.cpp`): returns `false` for an
+/// out-of-range colour, otherwise draws via `draw_info`.
+pub fn draw_color(dc: &ID2D1DeviceContext, color: i32, bx: D2D1_RECT_F, tahoe: bool) -> bool {
+    if !(0..COUNT as i32).contains(&color) {
+        return false;
+    }
+    draw_info(dc, &Info { color, emoji: String::new() }, bx, tahoe)
+}
+
+static BMPS: OnceLock<Mutex<HashMap<String, Option<ID2D1Bitmap>>>> = OnceLock::new();
+static BMP_DC: OnceLock<Mutex<isize>> = OnceLock::new();
+
+fn bmps() -> &'static Mutex<HashMap<String, Option<ID2D1Bitmap>>> {
+    BMPS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn bmp_dc() -> &'static Mutex<isize> {
+    BMP_DC.get_or_init(|| Mutex::new(0))
+}
+
+/// `PackDir(tahoe)` — the icon pack directory (`pastacor.cpp`):
+/// the exe's parent's parent + `icones\tahoe\` / `icones\sequoia\`.
+fn pack_dir(tahoe: bool) -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?.parent()?;
+    let mut p = dir.to_path_buf();
+    p.push("icones");
+    p.push(if tahoe { "tahoe" } else { "sequoia" });
+    Some(p)
+}
+
+fn wic_factory() -> Option<IWICImagingFactory> {
+    static WIC: OnceLock<crate::Shared<Option<IWICImagingFactory>>> = OnceLock::new();
+    WIC.get_or_init(|| crate::Shared(unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok() })).0.clone()
+}
+
+/// `LoadPng(file)` — WIC decode to 32bpp premultiplied BGRA pixels
+/// (`pastacor.cpp:LoadPng`).
+fn load_png(path: &std::path::Path) -> Option<(u32, u32, Vec<u8>)> {
+    let f = wic_factory()?;
+    let w = wide(path.to_string_lossy().as_ref());
+    unsafe {
+        let dec = f
+            .CreateDecoderFromFilename(PCWSTR::from_raw(w.as_ptr()), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)
+            .ok()?;
+        let fr = dec.GetFrame(0).ok()?;
+        let cv = f.CreateFormatConverter().ok()?;
+        cv.Initialize(&fr, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)
+            .ok()?;
+        let (mut wpx, mut hpx) = (0u32, 0u32);
+        cv.GetSize(&mut wpx, &mut hpx).ok()?;
+        let mut px = vec![0u8; (wpx as usize) * (hpx as usize) * 4];
+        cv.CopyPixels(std::ptr::null(), wpx * 4, &mut px).ok()?;
+        Some((wpx, hpx, px))
+    }
+}
+
+/// `TintedPixels(tahoe, color)` — the tinted `folder default.png`
+/// pixels (`pastacor.cpp`).
+fn tinted_pixels(tahoe: bool, color: i32) -> Option<(u32, u32, Vec<u8>)> {
+    let mut p = pack_dir(tahoe)?;
+    p.push("folder default.png");
+    let (w, h, mut px) = load_png(&p)?;
+    if (0..COUNT as i32).contains(&color) {
+        tint(&mut px, COLORS[color as usize]);
+    }
+    Some((w, h, px))
+}
+
+/// The cached tinted folder bitmap for `color`, keyed `t|/s| + color`
+/// and invalidated when the device context changes (`DrawInfo`).
+fn tinted_bitmap(dc: &ID2D1DeviceContext, color: i32, tahoe: bool) -> Option<ID2D1Bitmap> {
+    let key = format!("{}|{color}", if tahoe { "t" } else { "s" });
+    let raw = dc.as_raw() as isize;
+    {
+        let mut cur = bmp_dc().lock().unwrap();
+        if *cur != raw {
+            bmps().lock().unwrap().clear();
+            *cur = raw;
+        }
+    }
+    let mut map = bmps().lock().unwrap();
+    if let Some(b) = map.get(&key) {
+        return b.clone();
+    }
+    let bmp = match tinted_pixels(tahoe, color) {
+        Some((w, h, px)) => {
+            let props = D2D1_BITMAP_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                dpiX: 96.0,
+                dpiY: 96.0,
+            };
+            unsafe {
+                ID2D1RenderTarget::CreateBitmap(
+                    dc,
+                    D2D_SIZE_U { width: w, height: h },
+                    Some(px.as_ptr() as *const std::ffi::c_void),
+                    w * 4,
+                    &props,
+                )
+                .ok()
+            }
+        }
+        None => None,
+    };
+    map.insert(key, bmp.clone());
+    bmp
+}
+
+/// `EmojiBox(box)` — the emoji layout rect (`pastacor.cpp:230-260`).
+fn emoji_box(bx: D2D1_RECT_F) -> D2D1_RECT_F {
+    let s = bx.right - bx.left;
+    let cx = (bx.left + bx.right) / 2.0;
+    let cy = bx.top + s * 0.56;
+    let e = s * 0.40;
+    D2D1_RECT_F { left: cx - e, top: cy - e / 2.0 - s * 0.05, right: cx + e, bottom: cy + e / 2.0 + s * 0.05 }
+}
+
+static EMOJI_FMTS: OnceLock<Mutex<HashMap<i32, IDWriteTextFormat>>> = OnceLock::new();
+
+fn emoji_fmts() -> &'static Mutex<HashMap<i32, IDWriteTextFormat>> {
+    EMOJI_FMTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// `EmojiFormat(size)` — the centred `Segoe UI Emoji` format
+/// (`pastacor.cpp:EmojiFormat`), cached per size.
+fn emoji_format(size: f32) -> Option<IDWriteTextFormat> {
+    let key = size as i32;
+    let mut map = emoji_fmts().lock().unwrap();
+    if let Some(tf) = map.get(&key) {
+        return Some(tf.clone());
+    }
+    let dw = crate::gfx::dw().or_else(|| unsafe {
+        DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED).ok()
+    })?;
+    let tf = unsafe {
+        dw.CreateTextFormat(
+            PCWSTR::from_raw(wide("Segoe UI Emoji").as_ptr()),
+            None,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            size,
+            PCWSTR::from_raw(wide("").as_ptr()),
+        )
+        .ok()?
+    };
+    unsafe {
+        let _ = tf.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        let _ = tf.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    }
+    map.insert(key, tf.clone());
+    Some(tf)
 }
 
 /// Unused-import guard.

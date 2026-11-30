@@ -36,10 +36,38 @@ pub fn areas_list() -> Vec<RECT> {
     areas().lock().unwrap().clone()
 }
 
-/// `widgets::EditMenu(pt)` — show the widget edit menu at `pt`
-/// (stub: the menu is Direct2D).
-pub fn edit_menu(_pt: windows::Win32::Foundation::POINT) {
-    unimplemented!("Direct2D: widgets::EditMenu")
+/// `widgets::EditMenu(pt)` — show the widget edit menu at `pt`.
+///
+/// Port of `widgets::EditMenu` (`widgets.cpp`): nothing when there
+/// are no widget areas; otherwise one item per area plus "Organizar
+/// Widgets" (id 2), shown via the shared context menu. Toggling a
+/// widget needs the unported widget registry, so the choice is only
+/// logged here.
+pub fn edit_menu(pt: windows::Win32::Foundation::POINT) {
+    let areas = areas().lock().unwrap();
+    if areas.is_empty() {
+        return;
+    }
+    let mut items: Vec<crate::context_menu::Item> = areas
+        .iter()
+        .enumerate()
+        .map(|(i, _)| crate::context_menu::Item {
+            label: format!("Widget {}", i + 1),
+            id: 10 + i as i32,
+            ..Default::default()
+        })
+        .collect();
+    items.push(crate::context_menu::Item {
+        label: "Organizar Widgets".to_string(),
+        id: 2,
+        ..Default::default()
+    });
+    drop(areas);
+    let Some(owner) = widgets().hwnd() else { return };
+    let chosen = crate::context_menu::show_items(owner, pt, &items);
+    if chosen != 0 {
+        crate::log_line(&format!("widgets: menu escolheu {chosen} (alternância não implementada)"));
+    }
 }
 
 /// `widgets::SettingsChanged()` — the widget settings changed.
