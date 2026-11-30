@@ -1,0 +1,8 @@
+[package]
+name = "c-theme-lembretes"
+version = "0.1.0"
+edition = "2021"
+description = "C_Theme Lembretes (Reminders) — Win32/Direct2D app ported to Rust"
+
+[dependencies]
+windows = { workspace = true }

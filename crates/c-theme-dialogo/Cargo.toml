@@ -1,0 +1,25 @@
+[package]
+name = "c-theme-dialogo"
+version = "0.1.0"
+edition = "2021"
+description = "C_Theme Dialogo (Dialog DLL) — Win32 DLL ported to Rust (cdylib)"
+
+[lib]
+name = "c_theme_dialogo"
+path = "src/lib.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+windows-core = { workspace = true }
+windows = { workspace = true, features = [
+  "implement",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Threading",
+  "Win32_System_Com",
+  "Win32_System_Ole",
+  "Win32_Security",
+  "Win32_UI_Shell",
+  "Win32_UI_Shell_Common",
+  "Win32_UI_Shell_PropertiesSystem",
+  "Win32_UI_WindowsAndMessaging",
+] }

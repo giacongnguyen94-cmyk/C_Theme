@@ -1,0 +1,43 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/c-theme-comum",
+    "crates/c-theme-idioma",
+    "crates/c-theme-calculadora",
+    "crates/c-theme-shell",
+    "crates/c-theme-finder",
+    "crates/c-theme-ajustes",
+    "crates/c-theme-monitor",
+    "crates/c-theme-terminal",
+    "crates/c-theme-notas",
+    "crates/c-theme-captura",
+    "crates/c-theme-preview",
+    "crates/c-theme-lembretes",
+    "crates/c-theme-calendario",
+    "crates/c-theme-textedit",
+    "crates/c-theme-relogio",
+    "crates/c-theme-clima",
+    "crates/c-theme-contatos",
+    "crates/c-theme-fotos",
+    "crates/c-theme-timemachine",
+    "crates/c-theme-musica",
+    "crates/c-theme-quicktime",
+    "crates/c-theme-forcar",
+    "crates/c-theme-titulos",
+    "crates/c-theme-setup",
+    "crates/c-theme-janelas",
+    "crates/c-theme-dialogo",
+    "crates/c-theme-gancho",
+]
+
+# `windows` 0.58, verified by `cargo check --target
+# x86_64-pc-windows-msvc` on 2026-11-30 (0 errors, whole workspace).
+# Features pedidas por c-theme-comum: Win32_Graphics_Gdi (sombra/DIB),
+# Win32_UI_HiDpi (GetDpiForWindow), Win32_System_SystemInformation
+# (GetTickCount, usado por anim::Tick).
+[workspace.dependencies]
+windows = { version = "0.58", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Direct2D", "Win32_Graphics_DirectWrite", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_UI_HiDpi", "Win32_System_Performance", "Win32_System_SystemInformation", "Win32_System_LibraryLoader"] }
+# `windows-core` 0.58: direct dependency for crates using `#[implement]` — the
+# macro expands to `::windows_core::...` paths, which only resolve when the
+# crate is a direct dependency. Same version as the `windows` crate above.
+windows-core = { version = "0.58" }

@@ -1,0 +1,8 @@
+[package]
+name = "c-theme-preview"
+version = "0.1.0"
+edition = "2021"
+description = "C_Theme Preview — Win32/Direct2D app ported to Rust"
+
+[dependencies]
+windows = { workspace = true }

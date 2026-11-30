@@ -1,0 +1,12 @@
+[package]
+name = "c-theme-comum"
+version = "0.1.0"
+edition = "2021"
+
+# O crate `windows` compila em qualquer alvo (tipos/constantes Win32 existem
+# em todo o lado); só as CHAMADAS Win32 estão atrás de `#[cfg(windows)]`,
+# com stubs `unimplemented!` nos outros alvos — assim `cargo test` no host
+# Linux continua a compilar. A dependência só existe no alvo Windows (o
+# crate `windows` 0.58 é `#![cfg(windows)]` e vazio noutros alvos).
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Win32_Graphics_Direct2D_Common"] }

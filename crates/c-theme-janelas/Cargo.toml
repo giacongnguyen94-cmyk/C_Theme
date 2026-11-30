@@ -1,0 +1,31 @@
+[package]
+name = "c-theme-janelas"
+version = "0.1.0"
+edition = "2021"
+description = "C_Theme Janelas (Window DLL) — Win32 DLL ported to Rust (cdylib)"
+
+[lib]
+name = "c_theme_janelas"
+path = "src/lib.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+windows = { workspace = true, features = [
+  "Win32_System_Registry",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Threading",
+  "Win32_System_Memory",
+  "Win32_System_SystemInformation",
+  "Win32_System_Com",
+  "Win32_UI_Shell",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_HiDpi",
+  "Win32_Graphics_Gdi",
+  "Win32_Graphics_Dwm",
+  "Win32_Graphics_Direct3D11",
+  "Win32_Graphics_DirectWrite",
+  "Win32_Graphics_Dxgi",
+  "Win32_Graphics_DirectComposition",
+  "Win32_Graphics_Imaging",
+  "Win32_UI_WindowsAndMessaging",
+] }

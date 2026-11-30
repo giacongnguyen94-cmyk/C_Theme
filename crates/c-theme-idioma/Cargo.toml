@@ -1,0 +1,10 @@
+[package]
+name = "c-theme-idioma"
+version = "0.1.0"
+edition = "2021"
+description = "Port of C_Theme src/comum/idioma.h: UI language selection and Portuguese-keyed translation tables."
+
+# Windows-only: locale APIs (GetLocaleInfoEx, LCMapStringEx) used by
+# month_name/day_name/cap. Non-Windows builds use portable fallbacks.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = ["Win32_Foundation", "Win32_Globalization"] }

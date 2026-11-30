@@ -1,0 +1,8 @@
+[package]
+name = "c-theme-clima"
+version = "0.1.0"
+edition = "2021"
+description = "C_Theme Clima (Weather) — Win32/Direct2D app ported to Rust"
+
+[dependencies]
+windows = { workspace = true }

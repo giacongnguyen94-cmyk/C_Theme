@@ -1,0 +1,8 @@
+[package]
+name = "c-theme-ajustes"
+version = "0.1.0"
+edition = "2021"
+description = "C_Theme Ajustes (Settings) — Win32/Direct2D app ported to Rust"
+
+[dependencies]
+windows = { workspace = true }

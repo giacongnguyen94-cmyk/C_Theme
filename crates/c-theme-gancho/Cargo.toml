@@ -1,0 +1,16 @@
+[package]
+name = "c-theme-gancho"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "c_theme_gancho"
+path = "src/lib.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+windows = { workspace = true, features = [
+  "Win32_System_Threading",
+  "Win32_System_Memory",
+  "Win32_UI_WindowsAndMessaging",
+] }

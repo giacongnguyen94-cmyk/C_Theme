@@ -1,0 +1,8 @@
+[package]
+name = "c-theme-setup"
+version = "0.1.0"
+edition = "2021"
+description = "C_Theme Setup — Win32/Direct2D installer app ported to Rust"
+
+[dependencies]
+windows = { workspace = true }

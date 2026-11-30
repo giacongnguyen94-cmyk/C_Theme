@@ -1,0 +1,8 @@
+[package]
+name = "c-theme-terminal"
+version = "0.1.0"
+edition = "2021"
+description = "C_Theme Terminal — Win32/Direct2D app ported to Rust"
+
+[dependencies]
+windows = { workspace = true }
