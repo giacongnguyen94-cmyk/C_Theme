@@ -21,11 +21,23 @@
 //!   this port.
 //! - Skipped in the work phase (recorded in the install log
 //!   `%LOCALAPPDATA%\C_Theme\setup.log`): Mac cursor registry swap,
-//!   Task Scheduler autostart entry, file associations ("Abrir com"),
-//!   Start-menu shortcuts and the Explorer restart — these need the Task
-//!   Scheduler COM API / `IShellLink` / explorer control, not ported in
-//!   this pass. The core install (files + `modo.txt` + uninstall key +
-//!   fonts) is real.
+//!   Start-menu shortcuts and the Explorer restart. Autostart and file
+//!   associations ARE real now (see below).
+//!
+//! Autostart / associations (real, registry):
+//! - Autostart writes `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
+//!   (`C_Theme` → `"<dest>\bin\C_ThemeShell.exe"`, or `C_Theme Title Bars`
+//!   → `C_ThemeTitleBars.exe` in bars-only modes); the value is deleted
+//!   when the box is off and on uninstall. Note: the C++ original used a
+//!   Task Scheduler logon task instead; the Run key is the mechanism this
+//!   port was asked to use and is what Windows itself documents for
+//!   per-user autostart.
+//! - File associations register the C++ ProgIDs `SequoiaMusic.Audio` /
+//!   `SequoiaQuickTime.Video` under `HKCU\Software\Classes` (DefaultIcon,
+//!   `shell\open\command`, `Applications\<exe>` + `SupportedTypes`,
+//!   `OpenWithProgids` per extension, Capabilities +
+//!   `RegisteredApplications`), exactly like the C++ `AssocRegister`;
+//!   uninstall undoes all of it (`AssocUndo`).
 
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
@@ -60,11 +72,13 @@ use windows::{
         System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED},
         System::LibraryLoader::GetModuleHandleW,
         System::Registry::{
-            RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
-            KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_DWORD,
+            RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW,
+            RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_DWORD,
+            REG_NONE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
             RegGetValueW,
         },
         UI::Input::KeyboardAndMouse::VK_ESCAPE,
+        UI::Shell::{SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNF_IDLIST},
         UI::WindowsAndMessaging::*,
     },
 };
@@ -387,7 +401,7 @@ impl State {
             inst_ver: String::new(),
             src: PathBuf::new(),
             dest: PathBuf::new(),
-            ch: Choices::default(),
+            ch: Choices { assoc: assoc_installed(), ..Choices::default() },
             home_sel: 1,
             apps: APPS.iter().map(|(e, n)| AppInfo { exe: e, name: n, on: true }).collect(),
             hits: Vec::new(),
@@ -463,6 +477,215 @@ fn reg_set_str(key: HKEY, sub: &str, name: Option<&str>, value: &str) -> bool {
     ok
 }
 
+fn reg_del_value(key: HKEY, sub: &str, name: &str) {
+    let sub_w: Vec<u16> = sub.encode_utf16().chain([0]).collect();
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(key, PCWSTR(sub_w.as_ptr()), 0, KEY_WRITE, &mut hkey).0 == 0 {
+            let name_w: Vec<u16> = name.encode_utf16().chain([0]).collect();
+            let _ = RegDeleteValueW(hkey, PCWSTR(name_w.as_ptr()));
+            let _ = RegCloseKey(hkey);
+        }
+    }
+}
+
+fn reg_set_none(key: HKEY, sub: &str, name: &str) {
+    let sub_w: Vec<u16> = sub.encode_utf16().chain([0]).collect();
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegCreateKeyExW(key, PCWSTR(sub_w.as_ptr()), 0, PCWSTR::null(), REG_OPTION_NON_VOLATILE, KEY_WRITE, None, &mut hkey, None).0 == 0 {
+            let name_w: Vec<u16> = name.encode_utf16().chain([0]).collect();
+            let _ = RegSetValueExW(hkey, PCWSTR(name_w.as_ptr()), 0, REG_NONE, None);
+            let _ = RegCloseKey(hkey);
+        }
+    }
+}
+
+fn reg_key_exists(key: HKEY, sub: &str) -> bool {
+    let sub_w: Vec<u16> = sub.encode_utf16().chain([0]).collect();
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(key, PCWSTR(sub_w.as_ptr()), 0, KEY_READ, &mut hkey).0 == 0 {
+            let _ = RegCloseKey(hkey);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn reg_get_str(key: HKEY, sub: &str, name: Option<&str>) -> String {
+    let mut buf = [0u16; 2048];
+    let mut n = (buf.len() * 2) as u32;
+    let sub_w: Vec<u16> = sub.encode_utf16().chain([0]).collect();
+    let name_w: Vec<u16> = name.map(|s| s.encode_utf16().chain([0]).collect()).unwrap_or_default();
+    let r = unsafe {
+        RegGetValueW(
+            key,
+            PCWSTR(sub_w.as_ptr()),
+            if name.is_some() { PCWSTR(name_w.as_ptr()) } else { PCWSTR::null() },
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+            Some(&mut n),
+        )
+    };
+    if r.0 != 0 {
+        return String::new();
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..len])
+}
+
+// -- autostart (Run key) + file associations ("Abrir com") ------------------
+// Port of the C++ `TaskLogon`/`TaskDelete` intent and `AssocRegister`/
+// `AssocUndo` (`src/setup/main.cpp`): autostart via the per-user Run key
+// (see the module docs for why the Run key replaces the C++ Task
+// Scheduler task here), associations via `HKCU\Software\Classes`.
+
+const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+
+/// `(value name, exe)` for the autostart entry of a mode: full installs
+/// start the Shell, bars-only modes start the title-bars host, apps-only
+/// installs have no autostart entry (like the C++).
+fn autostart_target(mode: Mode) -> Option<(&'static str, &'static str)> {
+    match mode {
+        Mode::Full => Some(("C_Theme", "C_ThemeShell.exe")),
+        Mode::Bars | Mode::AppsBars => Some(("C_Theme Title Bars", "C_ThemeTitleBars.exe")),
+        Mode::Apps => None,
+    }
+}
+
+/// `Autostart(enable)` — set or remove the Run-key entry for `mode`.
+/// Returns `true` when the registry ended in the requested state.
+fn autostart_set(dest: &PathBuf, mode: Mode, enable: bool) -> bool {
+    match autostart_target(mode) {
+        Some((name, exe)) => {
+            if enable {
+                let exe_path = dest.join("bin").join(exe);
+                reg_set_str(HKEY_CURRENT_USER, RUN_KEY, Some(name), &format!("\"{}\"", exe_path.to_string_lossy()))
+            } else {
+                reg_del_value(HKEY_CURRENT_USER, RUN_KEY, name);
+                true
+            }
+        }
+        None => {
+            // Apps-only mode: no autostart entry must remain.
+            reg_del_value(HKEY_CURRENT_USER, RUN_KEY, "C_Theme");
+            reg_del_value(HKEY_CURRENT_USER, RUN_KEY, "C_Theme Title Bars");
+            true
+        }
+    }
+}
+
+fn autostart_remove_all() {
+    reg_del_value(HKEY_CURRENT_USER, RUN_KEY, "C_Theme");
+    reg_del_value(HKEY_CURRENT_USER, RUN_KEY, "C_Theme Title Bars");
+}
+
+struct Assoc {
+    exe_name: &'static str,
+    prog: &'static str,
+    type_name: &'static str,
+    app: &'static str,
+    cap_key: &'static str,
+    reg_name: &'static str,
+    exts: &'static [&'static str],
+}
+
+/// The C++ `ASSOC` table (`src/setup/main.cpp`), verbatim.
+const ASSOC: &[Assoc] = &[
+    Assoc {
+        exe_name: "C_ThemeMusic.exe",
+        prog: "SequoiaMusic.Audio",
+        type_name: "Audio File",
+        app: "Music",
+        cap_key: "Software\\SequoiaShell\\Musica\\Capabilities",
+        reg_name: "C_Theme Music",
+        exts: &[".mp3", ".m4a", ".flac", ".wav", ".aac", ".ogg", ".wma", ".aif", ".aiff", ".opus"],
+    },
+    Assoc {
+        exe_name: "C_ThemeQuickTime.exe",
+        prog: "SequoiaQuickTime.Video",
+        type_name: "Movie",
+        app: "QuickTime Player",
+        cap_key: "Software\\SequoiaShell\\QuickTime\\Capabilities",
+        reg_name: "C_Theme QuickTime Player",
+        exts: &[".mp4", ".mov", ".m4v", ".mkv", ".avi", ".wmv", ".webm", ".mpg", ".mpeg", ".3gp"],
+    },
+];
+
+/// `AssocRegister(a)` — the C++ function, verbatim in effect.
+fn assoc_register(dest: &PathBuf, a: &Assoc) {
+    let exe = dest.join("bin").join(a.exe_name);
+    let exe_s = exe.to_string_lossy();
+    let cmd = format!("\"{}\" \"%1\"", exe_s);
+    let cls = "Software\\Classes\\";
+    reg_set_str(HKEY_CURRENT_USER, &format!("{}{}", cls, a.prog), None, a.type_name);
+    reg_set_str(HKEY_CURRENT_USER, &format!("{}{}", cls, a.prog), Some("FriendlyTypeName"), a.type_name);
+    reg_set_str(HKEY_CURRENT_USER, &format!("{}{}\\DefaultIcon", cls, a.prog), None, &format!("\"{}\",0", exe_s));
+    reg_set_str(HKEY_CURRENT_USER, &format!("{}{}\\shell\\open\\command", cls, a.prog), None, &cmd);
+    let ap = format!("{}Applications\\{}", cls, a.exe_name);
+    reg_set_str(HKEY_CURRENT_USER, &ap, Some("FriendlyAppName"), a.app);
+    reg_set_str(HKEY_CURRENT_USER, &format!("{}\\shell\\open\\command", ap), None, &cmd);
+    reg_set_str(HKEY_CURRENT_USER, a.cap_key, Some("ApplicationName"), a.app);
+    reg_set_str(HKEY_CURRENT_USER, a.cap_key, Some("ApplicationDescription"), &format!("{} (C_Theme)", a.app));
+    reg_set_str(HKEY_CURRENT_USER, a.cap_key, Some("ApplicationIcon"), &format!("\"{}\",0", exe_s));
+    for e in a.exts {
+        reg_set_none(HKEY_CURRENT_USER, &format!("{}{}\\OpenWithProgids", cls, e), a.prog);
+        reg_set_str(HKEY_CURRENT_USER, &format!("{}\\SupportedTypes", ap), Some(e), "");
+        reg_set_str(HKEY_CURRENT_USER, &format!("{}\\FileAssociations", a.cap_key), Some(e), a.prog);
+    }
+    for old in ["Música (Sequoia)", "QuickTime Player (Sequoia)"] {
+        reg_del_value(HKEY_CURRENT_USER, "Software\\RegisteredApplications", old);
+    }
+    reg_set_str(HKEY_CURRENT_USER, "Software\\RegisteredApplications", Some(a.reg_name), a.cap_key);
+}
+
+/// `AssocUndo(a)` — the C++ function, verbatim in effect.
+fn assoc_undo(a: &Assoc) {
+    let cls = "Software\\Classes\\";
+    for e in a.exts {
+        reg_del_value(HKEY_CURRENT_USER, &format!("{}{}\\OpenWithProgids", cls, e), a.prog);
+    }
+    unsafe {
+        let sub: Vec<u16> = format!("{}{}", cls, a.prog).encode_utf16().chain([0]).collect();
+        let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(sub.as_ptr()));
+        let sub: Vec<u16> = format!("{}Applications\\{}", cls, a.exe_name).encode_utf16().chain([0]).collect();
+        let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(sub.as_ptr()));
+    }
+    reg_del_value(HKEY_CURRENT_USER, "Software\\RegisteredApplications", a.reg_name);
+    for old in ["Música (Sequoia)", "QuickTime Player (Sequoia)"] {
+        reg_del_value(HKEY_CURRENT_USER, "Software\\RegisteredApplications", old);
+    }
+    // `Parent(capKey)`: `Software\SequoiaShell\Musica` / `...\QuickTime`.
+    if let Some(p) = a.cap_key.rfind('\\') {
+        let sub: Vec<u16> = a.cap_key[..p].encode_utf16().chain([0]).collect();
+        unsafe {
+            let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(sub.as_ptr()));
+        }
+    }
+}
+
+/// Whether any association is currently registered (the C++ initial
+/// checkbox state: `assoc = !RegOpenKeyExW(SequoiaMusic.Audio)` is
+/// inverted there because the box means "add"; here `true` means the
+/// ProgID key exists, i.e. the apps are already in "Open with").
+fn assoc_installed() -> bool {
+    reg_key_exists(HKEY_CURRENT_USER, "Software\\Classes\\SequoiaMusic.Audio")
+}
+
+/// Whether `a` was previously registered pointing at `dest` (the C++
+/// update path re-registers only associations that already point here).
+fn assoc_points_at(dest: &PathBuf, a: &Assoc) -> bool {
+    let cmd = reg_get_str(
+        HKEY_CURRENT_USER,
+        &format!("Software\\Classes\\{}\\shell\\open\\command", a.prog),
+        None,
+    );
+    let want = dest.join("bin").to_string_lossy().to_lowercase();
+    !cmd.is_empty() && cmd.to_lowercase().contains(&want)
+}
 fn reg_set_dword(key: HKEY, sub: &str, name: &str, value: u32) -> bool {
     let sub_w: Vec<u16> = sub.encode_utf16().chain([0]).collect();
     let mut hkey = HKEY::default();
@@ -626,8 +849,44 @@ fn do_install(job: Job, work: Arc<Mutex<WorkState>>) {
         files.iter().filter_map(|f| std::fs::metadata(f).ok().map(|m| m.len())).sum()
     };
     reg_set_dword(HKEY_CURRENT_USER, uninst, "EstimatedSize", (total_size / 1024) as u32);
-    // Not ported in this pass (see the module docs).
-    log.push("não portado nesta passagem: cursor do Mac, tarefa agendada de início automático, associações \"Abrir com\", atalhos do Menu Iniciar, reinício do Explorer".to_string());
+    // Autostart (Run key) + file associations — real registry writes.
+    if job.update {
+        // Update: re-register only the associations that already point
+        // at this install (the C++ update path), leave autostart alone.
+        for a in ASSOC {
+            if assoc_points_at(&job.dest, a) {
+                assoc_register(&job.dest, a);
+                log.push(format!("associação atualizada: {} (Abrir com)", a.app));
+            }
+        }
+    } else {
+        let full = job.ch.mode == Mode::Full;
+        let apps = job.ch.mode == Mode::Apps || job.ch.mode == Mode::AppsBars;
+        if autostart_set(&job.dest, job.ch.mode, job.ch.autostart) {
+            log.push(if job.ch.autostart {
+                "início automático: chave Run registada".to_string()
+            } else {
+                "início automático: chave Run removida".to_string()
+            });
+        } else {
+            log.push("início automático: FALHOU a escrita da chave Run".to_string());
+            fails += 1;
+        }
+        if job.ch.assoc {
+            for a in ASSOC {
+                let want = full
+                    || (apps && job.apps.iter().any(|x| x.on && format!("{}.exe", x.exe) == a.exe_name));
+                if want && job.dest.join("bin").join(a.exe_name).exists() {
+                    assoc_register(&job.dest, a);
+                    log.push(format!("associação registada: {} (Abrir com)", a.app));
+                }
+            }
+            unsafe {
+                SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
+            }
+        }
+    }
+    log.push("não portado nesta passagem: cursor do Mac, atalhos do Menu Iniciar, reinício do Explorer".to_string());
     let _ = std::fs::write(job.dest.join("setup.log"), log.join("\n"));
     let mut w = work.lock().unwrap();
     w.progress = 1.0;
@@ -672,6 +931,15 @@ fn do_uninstall(job: Job, work: Arc<Mutex<WorkState>>) {
     unsafe {
         let sub: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\C_Theme".encode_utf16().chain([0]).collect();
         let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(sub.as_ptr()));
+    }
+    // Undo autostart + associations (the C++ uninstall removes the
+    // scheduled task and calls `AssocUndo` for both ProgIDs).
+    autostart_remove_all();
+    for a in ASSOC {
+        assoc_undo(a);
+    }
+    unsafe {
+        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
     }
     let mut w = work.lock().unwrap();
     w.progress = 1.0;

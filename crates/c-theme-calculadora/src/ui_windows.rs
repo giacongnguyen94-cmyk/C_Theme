@@ -7,19 +7,17 @@
 //! nos módulos puros; aqui fica só a janela, o desenho Direct2D/DirectWrite
 //! e a tradução rato/teclado → `KeyId`.
 //!
-//! Simplificações face ao original, documentadas (não são stubs vazios,
-//! são partes cuja API exacta do crate `windows` não foi possível verificar
-//! nesta passagem sem correr `cargo check`):
+//! Simplificações face ao original, documentadas (não são stubs vazios):
 //! - Sem tema "Leopard" (variante macOS do original) nem gradientes
 //!   metálicos; paletas claro/escuro do `Colors()`.
-//! - Sem ícone WIC (`PackIcon`), sem menus de contexto (`ModeMenu`,
-//!   `UnitMenu`, `HistoryMenu`): o botão de modo alterna os três modos e
-//!   clicar numa unidade de conversão avança para a seguinte.
-//! - Sem área de transferência (Copiar/Colar) nem atributos DWM; a janela
-//!   usa a barra de título normal do Windows (as "luzes" de fechar/minimizar
-//!   do original não existem — a janela tem os botões normais).
-//! - Animação de brilho das teclas (`Tick`/`g_glow`) reduzida a realce de
-//!   hover; sem `SetTimer`.
+//! - Sem ícone WIC (`PackIcon`) — não há nenhum asset de ícone no repo.
+//! - Área de transferência (Copiar/Colar), menus de contexto (`ModeMenu`,
+//!   `UnitMenu`, `HistoryMenu`) e atributos DWM (modo escuro, cor da
+//!   borda, cantos arredondados) são reais; os menus são Win32 simples
+//!   (`CreatePopupMenu` / `TrackPopupMenu`) em vez do `ctxmenu` do
+//!   original, que desenhava menus próprios.
+//! - O brilho das teclas (`Tick` / `g_glow`) é real: a tecla fica a 1.0
+//!   ao premir e decai `dt / 0.25` num temporizador de 16 ms.
 //! - Medição de texto usa `DrawText` com alinhamento em vez de
 //!   `IDWriteTextLayout`/`FitRuns` com encolhimento exacto.
 
@@ -29,14 +27,18 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{BOOL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{BOOL, HANDLE, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, HBRUSH, PAINTSTRUCT};
+use windows::Win32::Graphics::Gdi::{BeginPaint, ClientToScreen, EndPaint, InvalidateRect, HBRUSH, PAINTSTRUCT};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_BACK, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_RETURN};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -44,7 +46,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::calculadora::{Calculadora, Configuracao, KeyId, Modo};
 use crate::conversions::CATEGORIAS;
 use crate::engine::render_tokens_plain;
-use crate::formatacao::{format_num, format_typed, Separadores};
+use crate::formatacao::{format_num, format_typed, plain_num, Separadores};
 use crate::historico::Historico;
 use crate::programador::prog_fmt;
 
@@ -138,6 +140,9 @@ struct UiState {
     dark: bool,
     sci_w: f32,
     sci_h: f32,
+    /// Brilho das teclas (`g_glow` do C++): tecla → intensidade 0..=1.
+    glow: HashMap<KeyId, f32>,
+    glow_last: std::time::Instant,
 }
 
 /// Estado global da UI, só acedido pela thread da UI (como os globais do
@@ -895,6 +900,15 @@ fn draw_keys(rt: &ID2D1HwndRenderTarget, st: &mut UiState, cw: f32, ch: f32, pal
         if st.hover == Some(Target::Key(i)) && en {
             c = pal.hover;
         }
+        // Brilho (`g_glow` do C++): mistura em direcção ao branco
+        // (modo escuro ou tecla de operador) ou ao preto.
+        if let Some(g) = st.glow.get(&k.id) {
+            if *g > 0.0 {
+                let toward = if st.dark || style == 3 { rgb(255, 255, 255) } else { rgb(0, 0, 0) };
+                let f = *g * if style == 3 { 0.4 } else if st.dark { 0.32 } else { 0.14 };
+                c = mix(c, toward, f);
+            }
+        }
         let rad = ((r.right - r.left).min(r.bottom - r.top)) / 2.0;
         fill_rounded(rt, &r, rad, &c);
         if st.down == Some(Target::Key(i)) {
@@ -1084,15 +1098,7 @@ fn activate_target(st: &mut UiState, target: Target, cw: f32, ch: f32) -> bool {
             layout = true;
         }
         Target::ModeBtn => {
-            // O original abre um menu (ModeMenu); sem menus de contexto,
-            // o botão alterna os três modos.
-            let next = match st.calc.modo {
-                Modo::Basica => Modo::Cientifica,
-                Modo::Cientifica => Modo::Programador,
-                Modo::Programador => Modo::Basica,
-            };
-            st.calc.set_modo(next);
-            layout = true;
+            layout = mode_menu(st, cw);
         }
         Target::Hist(i) => {
             st.calc.use_history(i);
@@ -1100,15 +1106,10 @@ fn activate_target(st: &mut UiState, target: Target, cw: f32, ch: f32) -> bool {
         Target::Conv(which) => {
             if which == 2 {
                 std::mem::swap(&mut st.calc.conv_from, &mut st.calc.conv_to);
+                save_all(st);
             } else {
-                let n = CATEGORIAS[st.calc.conv_cat].unidades.len();
-                if which == 0 {
-                    st.calc.conv_from = (st.calc.conv_from + 1) % n;
-                } else {
-                    st.calc.conv_to = (st.calc.conv_to + 1) % n;
-                }
+                unit_menu(st, which, cw);
             }
-            save_all(st);
         }
         Target::Bit(b) => {
             let v = st.calc.prog.cur() ^ (1u64 << b);
@@ -1153,6 +1154,263 @@ fn mouse_point(lparam: LPARAM) -> (f32, f32) {
     let x = ((raw << 16) >> 16) as f32 / s;
     let y = (raw >> 16) as f32 / s;
     (x, y)
+}
+
+// -- área de transferência, menus e brilho (Copy/Paste, ModeMenu, UnitMenu,
+//    HistoryMenu, Flash/Tick do C++) -----------------------------------------
+
+fn wide_z(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn mix(a: D2D1_COLOR_F, b: D2D1_COLOR_F, f: f32) -> D2D1_COLOR_F {
+    D2D1_COLOR_F {
+        r: a.r + (b.r - a.r) * f,
+        g: a.g + (b.g - a.g) * f,
+        b: a.b + (b.b - a.b) * f,
+        a: a.a + (b.a - a.a) * f,
+    }
+}
+
+/// `Copy(text)` do C++: texto Unicode para a área de transferência.
+fn copy_to_clipboard(text: &str) {
+    unsafe {
+        if OpenClipboard(hwnd()).is_err() {
+            return;
+        }
+        let _ = EmptyClipboard();
+        let w = wide_z(text);
+        let bytes = w.len() * 2;
+        if let Ok(h) = GlobalAlloc(GMEM_MOVEABLE, bytes) {
+            let p = GlobalLock(h);
+            if !p.is_null() {
+                std::ptr::copy_nonoverlapping(w.as_ptr() as *const u8, p as *mut u8, bytes);
+                let _ = GlobalUnlock(h);
+                // No windows 0.52 `HGLOBAL` envolve um ponteiro e
+                // `HANDLE` um `isize`.
+                let _ = SetClipboardData(CF_UNICODETEXT.0 as u32, HANDLE(h.0 as isize));
+            }
+        }
+        let _ = CloseClipboard();
+    }
+}
+
+/// `Paste()` do C++ (só a leitura da área de transferência; o
+/// `Calculadora::paste` faz o resto).
+fn paste_from_clipboard() -> Option<String> {
+    unsafe {
+        if OpenClipboard(hwnd()).is_err() {
+            return None;
+        }
+        let h = GetClipboardData(CF_UNICODETEXT.0 as u32).ok()?;
+        let hg = HGLOBAL(h.0 as *mut _);
+        let p = GlobalLock(hg);
+        let mut out = None;
+        if !p.is_null() {
+            let mut len = 0usize;
+            while *(p as *const u16).add(len) != 0 {
+                len += 1;
+            }
+            out = Some(String::from_utf16_lossy(std::slice::from_raw_parts(p as *const u16, len)));
+            let _ = GlobalUnlock(hg);
+        }
+        let _ = CloseClipboard();
+        out
+    }
+}
+
+fn menu_item(menu: HMENU, label: &str, id: usize, checked: bool, disabled: bool) {
+    let wlabel = wide_z(label);
+    let flags = MF_STRING
+        | if checked { MF_CHECKED } else { MENU_ITEM_FLAGS(0) }
+        | if disabled { MF_DISABLED } else { MENU_ITEM_FLAGS(0) };
+    unsafe {
+        let _ = AppendMenuW(menu, flags, id, PCWSTR(wlabel.as_ptr()));
+    }
+}
+
+fn menu_separator(menu: HMENU) {
+    unsafe {
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    }
+}
+
+/// `ModeMenu` do C++ (menu Win32 simples; o original desenhava o
+/// menu com `ctxmenu`). Devolve `true` quando o modo/conversor mudou
+/// e a janela precisa de `apply_layout()`.
+fn mode_menu(st: &mut UiState, cw: f32) -> bool {
+    let menu = match unsafe { CreatePopupMenu() } {
+        Ok(m) => m,
+        Err(_) => return false,
+    };
+    let cur = st.calc.modo;
+    menu_item(menu, "Básica\tCtrl+1", 1, cur == Modo::Basica, false);
+    menu_item(menu, "Científica\tCtrl+2", 2, cur == Modo::Cientifica, false);
+    menu_item(menu, "Programador\tCtrl+3", 3, cur == Modo::Programador, false);
+    menu_separator(menu);
+    menu_item(menu, "Converter", 4, st.calc.converter && cur != Modo::Programador, cur == Modo::Programador);
+    menu_item(menu, "Modo RPN\tCtrl+R", 5, st.calc.rpn && cur != Modo::Programador, cur == Modo::Programador);
+    menu_separator(menu);
+    menu_item(menu, "Notas Matemáticas…", 6, false, true);
+    let (mx, my) = mode_btn_center(st, cw);
+    let sc = scale();
+    let mut pt = POINT { x: ((mx + 18.0 - 196.0) * sc).round() as i32, y: ((my + 18.0 + 6.0) * sc).round() as i32 };
+    let mut layout = false;
+    unsafe {
+        let _ = ClientToScreen(hwnd(), &mut pt);
+        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD, pt.x, pt.y, 0, hwnd(), None);
+        let _ = DestroyMenu(menu);
+        match cmd.0 {
+            1 => {
+                st.calc.set_modo(Modo::Basica);
+                layout = true;
+            }
+            2 => {
+                st.calc.set_modo(Modo::Cientifica);
+                layout = true;
+            }
+            3 => {
+                st.calc.set_modo(Modo::Programador);
+                layout = true;
+            }
+            4 => {
+                st.calc.converter = !st.calc.converter;
+                layout = true;
+            }
+            5 => {
+                // Igual ao atalho Ctrl+R já existente.
+                st.calc.rpn = !st.calc.rpn;
+                st.calc.rpn_state.stack.clear();
+                st.calc.rpn_state.entering = false;
+                st.calc.toks.clear();
+                st.calc.done = false;
+                save_all(st);
+            }
+            _ => {}
+        }
+        if layout {
+            save_all(st);
+        }
+    }
+    layout
+}
+
+/// `UnitMenu(which)` do C++: submenus por categoria, id `1 + c*100 + u`.
+fn unit_menu(st: &mut UiState, which: usize, cw: f32) {
+    let menu = match unsafe { CreatePopupMenu() } {
+        Ok(m) => m,
+        Err(_) => return,
+    };
+    let cur = if which == 0 { st.calc.conv_from } else { st.calc.conv_to };
+    for (c, cat) in CATEGORIAS.iter().enumerate() {
+        let sub = match unsafe { CreatePopupMenu() } {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        for (u, unit) in cat.unidades.iter().enumerate() {
+            let label = format!("{} ({})", unit.nome, unit.simbolo);
+            menu_item(sub, &label, 1 + c * 100 + u, c == st.calc.conv_cat && u == cur, false);
+        }
+        let wcat = wide_z(cat.nome);
+        let flags = MF_POPUP | if c == st.calc.conv_cat { MF_CHECKED } else { MENU_ITEM_FLAGS(0) };
+        unsafe {
+            let _ = AppendMenuW(menu, flags, sub.0 as usize, PCWSTR(wcat.as_ptr()));
+        }
+    }
+    let r = conv_unit_rect(st, cw, which);
+    let sc = scale();
+    let mut pt = POINT { x: (r.left * sc).round() as i32, y: ((r.bottom + 4.0) * sc).round() as i32 };
+    unsafe {
+        let _ = ClientToScreen(hwnd(), &mut pt);
+        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD, pt.x, pt.y, 0, hwnd(), None);
+        let _ = DestroyMenu(menu);
+        let id = cmd.0;
+        if id > 0 {
+            let c = ((id - 1) / 100) as usize;
+            let u = ((id - 1) % 100) as usize;
+            if c < CATEGORIAS.len() && u < CATEGORIAS[c].unidades.len() {
+                if c != st.calc.conv_cat {
+                    st.calc.conv_cat = c;
+                    let other = if u == 0 { 1 } else { 0 };
+                    if which == 0 {
+                        st.calc.conv_from = u;
+                        st.calc.conv_to = other;
+                    } else {
+                        st.calc.conv_to = u;
+                        st.calc.conv_from = other;
+                    }
+                } else if which == 0 {
+                    st.calc.conv_from = u;
+                } else {
+                    st.calc.conv_to = u;
+                }
+                save_all(st);
+            }
+        }
+    }
+}
+
+/// `HistoryMenu(i, screen)` do C++.
+fn history_menu(st: &mut UiState, i: i32, pt: POINT) {
+    let menu = match unsafe { CreatePopupMenu() } {
+        Ok(m) => m,
+        Err(_) => return,
+    };
+    let has = i >= 0;
+    menu_item(menu, "Copiar Resultado", 1, false, !has);
+    menu_item(menu, "Copiar Expressão", 2, false, !has);
+    menu_item(menu, "Apagar", 3, false, !has);
+    menu_separator(menu);
+    menu_item(menu, "Limpar Histórico", 4, false, st.calc.hist.is_empty());
+    let cmd = unsafe { TrackPopupMenu(menu, TPM_RETURNCMD, pt.x, pt.y, 0, hwnd(), None) };
+    unsafe {
+        let _ = DestroyMenu(menu);
+    }
+    match cmd.0 {
+        1 | 2 if has => {
+            if let Some(h) = st.calc.hist.itens.get(i as usize).cloned() {
+                if cmd.0 == 1 {
+                    copy_to_clipboard(&plain_num(h.valor));
+                } else {
+                    copy_to_clipboard(&render_tokens_plain(&h.toks));
+                }
+            }
+        }
+        3 if has => {
+            st.calc.hist.itens.remove(i as usize);
+            save_all(st);
+        }
+        4 => {
+            st.calc.hist.itens.clear();
+            save_all(st);
+        }
+        _ => {}
+    }
+    invalidate();
+}
+
+/// Menu Copiar/Colar do visor (o C++ mostra-o no `WM_NCRBUTTONUP`).
+fn copy_paste_menu(pt: POINT) {
+    let menu = match unsafe { CreatePopupMenu() } {
+        Ok(m) => m,
+        Err(_) => return,
+    };
+    menu_item(menu, "Copiar\tCtrl+C", 1, false, false);
+    menu_item(menu, "Colar\tCtrl+V", 2, false, false);
+    let cmd = unsafe { TrackPopupMenu(menu, TPM_RETURNCMD, pt.x, pt.y, 0, hwnd(), None) };
+    unsafe {
+        let _ = DestroyMenu(menu);
+    }
+    match cmd.0 {
+        1 => copy_to_clipboard(&state().calc.copy_text()),
+        2 => {
+            if let Some(t) = paste_from_clipboard() {
+                state().calc.paste(&t);
+                invalidate();
+            }
+        }
+        _ => {}
+    }
 }
 
 // -- WndProc -----------------------------------------------------------------
@@ -1211,6 +1469,29 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             }
             LRESULT(0)
         }
+        WM_TIMER => {
+            // `Tick()` do C++: o brilho decai `dt / 0.25`.
+            if have_state {
+                let st = state();
+                let dt = st.glow_last.elapsed().as_secs_f32();
+                st.glow_last = std::time::Instant::now();
+                let mut any = false;
+                st.glow.retain(|_, v| {
+                    *v -= dt / 0.25;
+                    if *v > 0.0 {
+                        any = true;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if !any {
+                    unsafe { let _ = KillTimer(hwnd, 1); };
+                }
+                invalidate();
+            }
+            LRESULT(0)
+        }
         WM_GETMINMAXINFO => {
             if have_state {
                 let st = state();
@@ -1235,6 +1516,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
                 if ctrl {
                     match wparam.0 as u8 {
+                        b'C' => {
+                            copy_to_clipboard(&state().calc.copy_text());
+                        }
+                        b'V' => {
+                            if let Some(t) = paste_from_clipboard() {
+                                state().calc.paste(&t);
+                            }
+                        }
                         b'1' => {
                             state().calc.set_modo(Modo::Basica);
                             apply_layout();
@@ -1321,6 +1610,16 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 let (x, y) = mouse_point(lparam);
                 let (cw, ch) = client_size(hwnd);
                 let tg = hit_target(state(), cw, ch, x, y);
+                // `Flash(id)` do C++: a tecla fica com brilho 1.0
+                // enquanto está premida.
+                if let Some(Target::Key(i)) = tg {
+                    let keys = build_keys(state().calc.modo);
+                    if let Some(k) = keys.get(i) {
+                        if key_enabled(k.id, state()) {
+                            state().glow.insert(k.id, 1.0);
+                        }
+                    }
+                }
                 state().down = tg;
                 invalidate();
             }
@@ -1334,15 +1633,53 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 let down = state().down;
                 state().down = None;
                 if down.is_some() && down == tg {
+                    let was_key = matches!(tg, Some(Target::Key(_)));
                     let needs_layout = match tg {
                         Some(t) => activate_target(state(), t, cw, ch),
                         None => false,
                     };
+                    if was_key {
+                        // Ao largar a tecla começa o decaimento do brilho.
+                        let st = state();
+                        st.glow_last = std::time::Instant::now();
+                        unsafe { SetTimer(hwnd, 1, 16, None) };
+                    }
                     if needs_layout {
                         apply_layout();
                     }
                     invalidate();
                 }
+            }
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            if have_state {
+                let (x, y) = mouse_point(lparam);
+                let (cw, ch) = client_size(hwnd);
+                let mut pt = POINT { x: (x * scale()) as i32, y: (y * scale()) as i32 };
+                unsafe {
+                    let _ = ClientToScreen(hwnd, &mut pt);
+                }
+                if state().calc.sidebar && x < SBW && y >= TB {
+                    let tg = hit_target(state(), cw, ch, x, y);
+                    let idx = match tg {
+                        Some(Target::Hist(i)) => i as i32,
+                        _ => -1,
+                    };
+                    history_menu(state(), idx, pt);
+                } else {
+                    copy_paste_menu(pt);
+                }
+                invalidate();
+            }
+            LRESULT(0)
+        }
+        WM_NCRBUTTONUP => {
+            if have_state {
+                // `lparam` já vem em coordenadas de ecrã.
+                let x = ((lparam.0 as u32 & 0xffff) as u16 as i16) as i32;
+                let y = (((lparam.0 as u32 >> 16) & 0xffff) as u16 as i16) as i32;
+                copy_paste_menu(POINT { x, y });
             }
             LRESULT(0)
         }
@@ -1377,6 +1714,8 @@ pub fn run() {
             dark: true,
             sci_w,
             sci_h,
+            glow: HashMap::new(),
+            glow_last: std::time::Instant::now(),
         });
     }
 
@@ -1427,6 +1766,18 @@ pub fn run() {
         return;
     }
     unsafe { GHWND = hwnd };
+    // Atributos DWM do original (2054–2057): modo escuro (20), cor da
+    // borda (34) e cantos arredondados (33 = 2). O cloak (13) era
+    // transitório no arranque do C++ e não se aplica aqui.
+    unsafe {
+        let dark = BOOL(if state().dark { 1 } else { 0 });
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const BOOL as *const std::ffi::c_void, 4);
+        // COLORREF: RGB(70,74,78) / RGB(196,196,200).
+        let border: u32 = if state().dark { 0x004E4A46 } else { 0x00C8C4C4 };
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &border as *const u32 as *const std::ffi::c_void, 4);
+        let corner: i32 = 2;
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner as *const i32 as *const std::ffi::c_void, 4);
+    }
     unsafe { ShowWindow(hwnd, SW_SHOWNORMAL) };
     apply_layout();
 

@@ -17,7 +17,8 @@ use windows::Win32::Media::MediaFoundation::{
     IMFAttributes, IMFMediaEngine, IMFMediaEngineClassFactory, IMFMediaEngineNotify, IMFMediaEngineNotify_Impl,
     MFCreateAttributes, MFCreateDXGIDeviceManager, MFStartup, CLSID_MFMediaEngineClassFactory, MF_MEDIA_ENGINE_CALLBACK,
     MF_MEDIA_ENGINE_DXGI_MANAGER, MF_MEDIA_ENGINE_EVENT, MF_MEDIA_ENGINE_EVENT_ENDED,
-    MF_MEDIA_ENGINE_EVENT_ERROR, MF_MEDIA_ENGINE_EVENT_LOADEDDATA, MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT,
+    MF_MEDIA_ENGINE_EVENT_ERROR, MF_MEDIA_ENGINE_EVENT_LOADEDDATA, MF_MEDIA_ENGINE_EVENT_PAUSE,
+    MF_MEDIA_ENGINE_EVENT_PLAY, MF_MEDIA_ENGINE_EVENT_PLAYING, MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT,
     MF_VERSION,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
@@ -48,9 +49,14 @@ struct Media {
     path: String,
     failed: bool,
     ended: bool,
-    // `IMFMediaEngine` has no `GetPaused` in windows 0.58, so the
-    // paused state is tracked here: the only `Play`/`Pause` callers
-    // are `open` / `toggle_play` in this file.
+    // `IMFMediaEngine` has no `GetPaused` in windows 0.58 (the
+    // Media Foundation engine simply does not expose a paused
+    // getter), so the paused state is driven by the engine's own
+    // events: `MF_MEDIA_ENGINE_EVENT_PAUSE` sets it, `PLAY` /
+    // `PLAYING` clear it. `open` / `toggle_play` still update it on
+    // the call sites below, but an engine-side pause (e.g. the
+    // media ending or the engine stalling) is now reflected too,
+    // instead of the field only mirroring local calls.
     paused: bool,
     texture: Option<ID3D11Texture2D>,
     frame: Option<ID2D1Bitmap>,
@@ -186,6 +192,12 @@ pub fn on_event(ev: u32) {
         }
     } else if ev == MF_MEDIA_ENGINE_EVENT_ERROR.0 as u32 {
         m.failed = true;
+    } else if ev == MF_MEDIA_ENGINE_EVENT_PAUSE.0 as u32 {
+        // Engine-reported pause (see the `paused` field): the engine
+        // itself says playback paused.
+        m.paused = true;
+    } else if ev == MF_MEDIA_ENGINE_EVENT_PLAY.0 as u32 || ev == MF_MEDIA_ENGINE_EVENT_PLAYING.0 as u32 {
+        m.paused = false;
     } else if ev == MF_MEDIA_ENGINE_EVENT_ENDED.0 as u32 {
         m.ended = true;
     }
@@ -228,8 +240,10 @@ pub fn video_h() -> u32 {
     media().lock().unwrap().video_h
 }
 
-/// `media::Paused()` — whether playback is paused (tracked state;
-/// see the `paused` field).
+/// `media::Paused()` — whether playback is paused. The state is
+/// driven by the engine's own `PAUSE` / `PLAY` / `PLAYING` events
+/// (there is no `IMFMediaEngine::GetPaused` in windows 0.58), with
+/// `open` / `toggle_play` updating it on their call sites too.
 pub fn paused() -> bool {
     let m = media().lock().unwrap();
     m.engine.is_some() && m.paused

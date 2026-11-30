@@ -11,18 +11,23 @@
 //! (`L\tid\tname\tcolor`, `R\tid\tlist\tdone\tdue\ttitle\tflag\tnotes`).
 //!
 //! Gaps vs the original (kept honest, not faked):
-//! - No repeat rules, no location/date picker sheets: clicking a due
-//!   date cycles Sem data → Hoje → Amanhã → +7 dias. No URL field.
+//! - Repeat rules are real (`Rem::repeat`, `advance()` — daily /
+//!   weekdays / weekly / monthly / yearly, as in `Advance()` of
+//!   `src/lembretes/main.cpp`): completing a repeating reminder
+//!   advances its due date instead of marking it done. No
+//!   location/date picker sheets: clicking a due date cycles Sem
+//!   data → Hoje → Amanhã → +7 dias. No URL field.
 //! - No notification scheduling (the original arms Win32 timers to
 //!   post reminders); due items are only shown, not notified.
-//! - No drag-and-drop between lists.
+//! - No drag-and-drop between lists; subtasks (`parent`) are
+//!   persisted in the file format but have no creation UI.
 
 use std::cell::UnsafeCell;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{BOOL, HINSTANCE, HWND, LPARAM, LRESULT, RECT, SYSTEMTIME, WPARAM};
+use windows::Win32::Foundation::{BOOL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SYSTEMTIME, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
@@ -112,6 +117,107 @@ struct Rem {
     title: String,
     flag: bool,
     notes: String,
+    /// Repeat rule, as in the C++ (`Rem::repeat`): 0 = never,
+    /// 1 = daily, 2 = weekdays, 3 = weekly, 4 = monthly, 5 = yearly.
+    repeat: i32,
+    /// Parent reminder id for subtasks (C++ `Rem::parent`); 0 = none.
+    parent: i32,
+}
+
+/// Repeat-rule labels, in the C++ order (`rn[]` in `RowMenu`).
+const REPEAT_NAMES: [&str; 6] =
+    ["Nunca", "Diariamente", "Dias de Semana", "Semanalmente", "Mensalmente", "Anualmente"];
+
+fn days_in_month(y: i64, m: u32) -> u32 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 30,
+    }
+}
+
+/// `Advance()` from `src/lembretes/main.cpp`, adapted to the day
+/// granularity used here (`due` is a day count, the C++ used
+/// minutes): move `due` forward by the repeat rule until it is no
+/// longer in the past.
+fn advance(r: &mut Rem) {
+    if r.repeat == 0 || r.due == 0 {
+        return;
+    }
+    let today = today_days();
+    while r.due < today {
+        match r.repeat {
+            1 => r.due += 1, // daily
+            2 => {
+                // weekdays: skip Saturday (6) and Sunday (0)
+                loop {
+                    r.due += 1;
+                    let wd = (((r.due + 4) % 7 + 7) % 7) as u32; // 0 = Sunday
+                    if wd != 0 && wd != 6 {
+                        break;
+                    }
+                }
+            }
+            3 => r.due += 7, // weekly
+            4 => {
+                // monthly: same day-of-month, clamped to the month
+                let (y, m, d) = civil_from_days(r.due);
+                let total = y * 12 + (m as i64 - 1) + 1;
+                let ny = total.div_euclid(12);
+                let nm = (total.rem_euclid(12) + 1) as u32;
+                r.due = days_from_civil(ny, nm, d.min(days_in_month(ny, nm)));
+            }
+            5 => {
+                // yearly
+                let (y, m, d) = civil_from_days(r.due);
+                r.due = days_from_civil(y + 1, m, d.min(days_in_month(y + 1, m)));
+            }
+            _ => return,
+        }
+    }
+    // If the due day is today it stays (a daily reminder completed
+    // today reappears tomorrow only after `advance` runs again);
+    // the C++ loop only advances while strictly past, so a due date
+    // equal to today is kept — but completing it must move it
+    // forward at least once, which the caller guarantees by calling
+    // `advance` after bumping past today (see `complete`).
+}
+
+/// `Complete()` from `src/lembretes/main.cpp`: completing a
+/// repeating reminder with a due date advances it to its next
+/// occurrence instead of marking it done; otherwise it toggles
+/// `done` like before.
+fn complete(r: &mut Rem) {
+    if !r.done && r.repeat != 0 && r.due != 0 {
+        // Step one occurrence forward first so `advance` (which
+        // only moves past dates) always makes progress.
+        match r.repeat {
+            1 | 2 => r.due += 1,
+            3 => r.due += 7,
+            4 => {
+                let (y, m, d) = civil_from_days(r.due);
+                let total = y * 12 + (m as i64 - 1) + 1;
+                let ny = total.div_euclid(12);
+                let nm = (total.rem_euclid(12) + 1) as u32;
+                r.due = days_from_civil(ny, nm, d.min(days_in_month(ny, nm)));
+            }
+            5 => {
+                let (y, m, d) = civil_from_days(r.due);
+                r.due = days_from_civil(y + 1, m, d.min(days_in_month(y + 1, m)));
+            }
+            _ => {}
+        }
+        advance(r);
+        return;
+    }
+    r.done = !r.done;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -244,14 +350,16 @@ impl UiState {
         }
         for r in &self.rems {
             out.push_str(&format!(
-                "R\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                "R\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
                 r.id,
                 r.list,
                 if r.done { 1 } else { 0 },
                 r.due,
                 esc(&r.title),
                 if r.flag { 1 } else { 0 },
-                esc(&r.notes)
+                esc(&r.notes),
+                r.repeat,
+                r.parent
             ));
         }
         let _ = std::fs::write(dir.join("lembretes.txt"), out);
@@ -269,6 +377,11 @@ impl UiState {
                 }
             } else if f.len() >= 8 && f[0] == "R" {
                 if let (Ok(id), Ok(list), Ok(due)) = (f[1].parse(), f[2].parse(), f[4].parse()) {
+                    // Extra fields are the C++ `R` columns 8 (repeat)
+                    // and 9 (parent); files written before they
+                    // existed simply lack them.
+                    let repeat = f.get(8).and_then(|v| v.parse().ok()).unwrap_or(0);
+                    let parent = f.get(9).and_then(|v| v.parse().ok()).unwrap_or(0);
                     self.rems.push(Rem {
                         id,
                         list,
@@ -277,6 +390,8 @@ impl UiState {
                         title: unesc(f[5]),
                         flag: f[6] == "1",
                         notes: unesc(f[7]),
+                        repeat,
+                        parent,
                     });
                     self.next_id = self.next_id.max(id + 1);
                 }
@@ -565,9 +680,18 @@ fn draw_main(rt: &ID2D1HwndRenderTarget, st: &mut UiState, cw: f32, ch: f32, p: 
             let tc = if r.done { p.sub } else { p.text };
             draw_text(rt, st, &r.title, &rect(x0 + 48.0, y + 2.0, cw - 150.0, y + 26.0), 14.0, false, &tc, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             let due = fmt_due(r.due);
-            if !due.is_empty() {
-                let dc = if r.due < today_days() && !r.done { &p.red } else { &p.sub };
-                draw_text(rt, st, &due, &rect(x0 + 48.0, y + 24.0, cw - 150.0, y + 40.0), 11.0, false, dc, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            // Sub-line: due date plus the repeat rule, as in the
+            // C++ (`"  ↻ " + rn[repeat]`).
+            let mut sub = due.clone();
+            if r.repeat != 0 {
+                if !sub.is_empty() {
+                    sub.push_str("  ");
+                }
+                sub.push_str(&format!("↻ {}", REPEAT_NAMES[(r.repeat as usize).min(5)]));
+            }
+            if !sub.is_empty() {
+                let dc = if r.due != 0 && r.due < today_days() && !r.done { &p.red } else { &p.sub };
+                draw_text(rt, st, &sub, &rect(x0 + 48.0, y + 24.0, cw - 150.0, y + 40.0), 11.0, false, dc, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             }
             // flag
             let fc = if r.flag { &p.orange } else { &p.sub };
@@ -658,10 +782,10 @@ fn on_click(x: f32, y: f32) {
     for r in &rows {
         if in_rect(&rect(SIDE + 8.0, ry, cw - 8.0, ry + 40.0), x, y) {
             if x < SIDE + 44.0 {
-                // toggle done
+                // toggle done (repeating reminders advance instead)
                 let id = r.id;
                 if let Some(rr) = st.rems.iter_mut().find(|e| e.id == id) {
-                    rr.done = !rr.done;
+                    complete(rr);
                 }
                 st.save();
             } else if x > cw - 60.0 {
@@ -708,7 +832,7 @@ fn on_char(c: char) {
                     let due = if st.sel == Sel::Smart(Smart::Today) { today_days() } else { 0 };
                     let id = st.next_id;
                     st.next_id += 1;
-                    st.rems.push(Rem { id, list, done: false, due, title, flag: false, notes: String::new() });
+                    st.rems.push(Rem { id, list, done: false, due, title, flag: false, notes: String::new(), repeat: 0, parent: 0 });
                     st.new_text.clear();
                     st.save();
                 }
@@ -754,6 +878,53 @@ fn on_wheel(delta: i32) {
     let st = state();
     st.scroll = (st.scroll - delta as f32 * 0.5).max(0.0);
     invalidate();
+}
+
+/// Right-click row menu (`RowMenu` in `src/lembretes/main.cpp`):
+/// the "Repetir" submenu with the six repeat rules. Setting a rule
+/// on a reminder without a due date gives it tomorrow's date at
+/// 9:00's day (the C++ `SetDue(r, 3)` — tomorrow — here in day
+/// granularity).
+fn row_menu(id: i32, sx: i32, sy: i32) {
+    let (cur, has_due) = {
+        let st = state();
+        match st.rems.iter().find(|r| r.id == id) {
+            Some(r) => (r.repeat, r.due != 0),
+            None => return,
+        }
+    };
+    unsafe {
+        let rep = CreatePopupMenu().unwrap_or_default();
+        if rep.is_invalid() {
+            return;
+        }
+        for (i, name) in REPEAT_NAMES.iter().enumerate() {
+            let wname: Vec<u16> = name.encode_utf16().chain([0]).collect();
+            let flags = MF_STRING | if cur as usize == i { MF_CHECKED } else { MENU_ITEM_FLAGS(0) };
+            let _ = AppendMenuW(rep, flags, 400 + i, PCWSTR(wname.as_ptr()));
+        }
+        let menu = CreatePopupMenu().unwrap_or_default();
+        if menu.is_invalid() {
+            let _ = DestroyMenu(rep);
+            return;
+        }
+        let _ = AppendMenuW(menu, MF_POPUP, rep.0 as usize, w!("Repetir"));
+        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, sx, sy, 0, hwnd(), None);
+        let _ = DestroyMenu(menu);
+        let _ = DestroyMenu(rep);
+        let c = cmd.0 as i32;
+        if (400..=405).contains(&c) {
+            let st = state();
+            if let Some(r) = st.rems.iter_mut().find(|r| r.id == id) {
+                r.repeat = c - 400;
+                if r.repeat != 0 && !has_due {
+                    r.due = today_days() + 1;
+                }
+            }
+            st.save();
+            invalidate();
+        }
+    }
 }
 
 // --- window ------------------------------------------------------------------
@@ -858,6 +1029,17 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                 if has_state() {
                     let (x, y) = mouse_xy(lparam);
                     on_click(x, y);
+                }
+                LRESULT(0)
+            }
+            WM_RBUTTONUP => {
+                if has_state() {
+                    let id = state().hover;
+                    if id >= 0 {
+                        let mut pt = POINT { x: 0, y: 0 };
+                        let _ = GetCursorPos(&mut pt);
+                        row_menu(id, pt.x, pt.y);
+                    }
                 }
                 LRESULT(0)
             }

@@ -10,6 +10,7 @@ path = "src/lib.rs"
 crate-type = ["cdylib"]
 
 [dependencies]
+c-theme-janelas-core = { path = "../c-theme-janelas-core" }
 windows = { workspace = true, features = [
   "Win32_System_Registry",
   "Win32_Storage_FileSystem",

@@ -26,6 +26,7 @@ members = [
     "crates/c-theme-titulos",
     "crates/c-theme-setup",
     "crates/c-theme-janelas",
+    "crates/c-theme-janelas-core",
     "crates/c-theme-dialogo",
     "crates/c-theme-gancho",
     "crates/c-theme-tools",

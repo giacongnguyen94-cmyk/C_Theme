@@ -103,6 +103,14 @@ dependencies = [
 name = "c-theme-janelas"
 version = "0.1.0"
 dependencies = [
+ "c-theme-janelas-core",
+ "windows 0.58.0",
+]
+
+[[package]]
+name = "c-theme-janelas-core"
+version = "0.1.0"
+dependencies = [
  "windows 0.58.0",
 ]
 
@@ -196,6 +204,7 @@ dependencies = [
 name = "c-theme-titulos"
 version = "0.1.0"
 dependencies = [
+ "c-theme-janelas-core",
  "windows 0.58.0",
 ]
 

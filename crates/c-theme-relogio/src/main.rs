@@ -20,10 +20,13 @@
 //!   forwards the requested tab via the `C_ThemeRelogioAba` message.
 //!
 //! Differences from the C++ original, documented:
-//! - "Outra Cidade…" searches only the 34 built-in cities (substring
-//!   match). The C++ queried `geocoding-api.open-meteo.com` over WinHTTP
-//!   and converted the IANA zone via `icu.dll` (`ucal_getWindowsTimeZoneID`);
-//!   that network lookup is not ported in this pass.
+//! - "Outra Cidade…" searches the 34 built-in cities first, then
+//!   queries `geocoding-api.open-meteo.com` over WinHTTP (like the
+//!   C++ `FindCity`) and converts the IANA zone via `icu.dll`
+//!   (`ucal_getWindowsTimeZoneID`, like the C++ `CityFound`); the
+//!   found city is added as a custom city and persisted. If the
+//!   network lookup or the conversion fails, "Cidade não
+//!   encontrada." is shown.
 //! - Inline text fields (city search, alarm time/label) are real child
 //!   `EDIT` controls, as in the C++ `FieldOpen`, instead of the shared
 //!   `app2d` field helper.
@@ -34,7 +37,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::{
-    core::{w, PCWSTR},
+    core::{s, w, PCWSTR},
     Win32::{
         Foundation::{
             GetLastError, FILETIME, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SYSTEMTIME,
@@ -68,8 +71,9 @@ use windows::{
         Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
         Graphics::Gdi::{BeginPaint, ClientToScreen, EndPaint, InvalidateRect, PAINTSTRUCT},
         Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC},
+        Networking::WinHttp::*,
         System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED},
-        System::LibraryLoader::GetModuleHandleW,
+        System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32},
         System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD},
         System::SystemInformation::{GetLocalTime, GetSystemTime},
         System::Threading::CreateMutexW,
@@ -86,6 +90,7 @@ const WIDTH: i32 = 1046;
 const HEIGHT: i32 = 768;
 const TB: f32 = 52.0;
 const CUSTOM0: i32 = 1000;
+const WM_CITYFOUND: u32 = WM_APP + 5;
 
 // -- cities (CITIES + COORDS from src/relogio/main.cpp) ----------------------
 
@@ -350,6 +355,7 @@ struct State {
     field_busy: bool,
     last_alarm_min: i32,
     msg_aba: u32,
+    hwnd: HWND,
 }
 
 impl State {
@@ -380,6 +386,7 @@ impl State {
             field_busy: false,
             last_alarm_min: -1,
             msg_aba: 0,
+            hwnd: HWND::default(),
         }
     }
 }
@@ -1106,6 +1113,125 @@ fn field_text(hwnd: HWND) -> String {
     String::from_utf16_lossy(&buf[..n as usize])
 }
 
+/// Minimal JSON string-field reader: `"key":"value"`.
+fn json_str_field(body: &str, key: &str) -> Option<String> {
+    let pat = format!("\"{}\":\"", key);
+    let i = body.find(&pat)? + pat.len();
+    let rest = &body[i..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+fn http_get(host: &str, path: &str) -> String {
+    unsafe {
+        let ses = WinHttpOpen(
+            w!("C_Theme-Relogio/1.0"),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        );
+        if ses.is_null() {
+            return String::new();
+        }
+        let host_w: Vec<u16> = host.encode_utf16().chain(std::iter::once(0)).collect();
+        let con = WinHttpConnect(ses, PCWSTR(host_w.as_ptr()), 443, 0);
+        if con.is_null() {
+            let _ = WinHttpCloseHandle(ses);
+            return String::new();
+        }
+        let path_w: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+        let req = WinHttpOpenRequest(
+            con,
+            w!("GET"),
+            PCWSTR(path_w.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            std::ptr::null(),
+            WINHTTP_FLAG_SECURE,
+        );
+        if req.is_null() {
+            let _ = WinHttpCloseHandle(con);
+            let _ = WinHttpCloseHandle(ses);
+            return String::new();
+        }
+        let mut out = Vec::new();
+        if WinHttpSendRequest(req, None, None, 0, 0, 0).is_ok()
+            && WinHttpReceiveResponse(req, std::ptr::null_mut()).is_ok()
+        {
+            let mut buf = vec![0u8; 8192];
+            loop {
+                let mut read: u32 = 0;
+                if WinHttpReadData(req, buf.as_mut_ptr() as *mut _, buf.len() as u32, &mut read).is_err() || read == 0 {
+                    break;
+                }
+                out.extend_from_slice(&buf[..read as usize]);
+            }
+        }
+        let _ = WinHttpCloseHandle(req);
+        let _ = WinHttpCloseHandle(con);
+        let _ = WinHttpCloseHandle(ses);
+        String::from_utf8_lossy(&out).to_string()
+    }
+}
+
+/// Convert an IANA time-zone id to a Windows time-zone id via
+/// `icu.dll` (`ucal_getWindowsTimeZoneID`), like the C++ `CityFound`.
+/// Returns `None` when `icu.dll` is missing or the id is unknown.
+fn iana_to_windows_tz(iana: &str) -> Option<String> {
+    type UcalFn = unsafe extern "system" fn(*const u16, i32, *mut u16, i32, *mut i32) -> i32;
+    unsafe {
+        let lib = LoadLibraryExW(w!("icu.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
+        let proc = GetProcAddress(lib, s!("ucal_getWindowsTimeZoneID"))?;
+        let f: UcalFn = std::mem::transmute(proc);
+        let id: Vec<u16> = iana.encode_utf16().collect();
+        let mut out = vec![0u16; 128];
+        let mut status = 0i32;
+        let n = f(id.as_ptr(), id.len() as i32, out.as_mut_ptr(), out.len() as i32, &mut status);
+        if status != 0 || n <= 0 {
+            return None;
+        }
+        Some(String::from_utf16_lossy(&out[..n as usize]))
+    }
+}
+
+/// Online city lookup, like the C++ `FindCity`: query
+/// `geocoding-api.open-meteo.com` for the first match, convert its
+/// IANA zone to a Windows zone id, and post `WM_CITYFOUND` with a
+/// boxed `Custom` (or a null LPARAM when nothing is found, so the
+/// UI thread can show "Cidade não encontrada.").
+fn find_city_online(hwnd: HWND, query: String) {
+    let hwnd_addr = hwnd.0 as usize;
+    std::thread::spawn(move || {
+        let hwnd = HWND(hwnd_addr as *mut _);
+        let enc: String = query
+            .bytes()
+            .map(|b| {
+                if b.is_ascii_alphanumeric() || b == b'-' || b == b'.' {
+                    (b as char).to_string()
+                } else {
+                    format!("%{:02X}", b)
+                }
+            })
+            .collect();
+        let path = format!("/v1/search?count=1&language=pt&name={}", enc);
+        let body = http_get("geocoding-api.open-meteo.com", &path);
+        let found = (|| {
+            let name = json_str_field(&body, "name")?;
+            let tz = json_str_field(&body, "timezone")?;
+            let win_tz = iana_to_windows_tz(&tz)?;
+            Some(Custom { name, tz: win_tz })
+        })();
+        let lparam = match found {
+            Some(c) => Box::into_raw(Box::new(c)) as isize,
+            None => 0,
+        };
+        unsafe {
+            let _ = PostMessageW(hwnd, WM_CITYFOUND, WPARAM(0), LPARAM(lparam));
+        }
+    });
+}
+
 /// Commit (or cancel) the inline field. `enter` false = Escape: discard.
 fn field_commit(enter: bool) {
     let (kind, arg, text, hwnd) = {
@@ -1141,9 +1267,8 @@ fn field_commit(enter: bool) {
                 Some(_) => {}
                 None => {
                     drop(st);
-                    unsafe {
-                        let _ = MessageBoxW(None, w!("Cidade não encontrada."), w!("Relógio"), MB_OK | MB_ICONINFORMATION);
-                    }
+                    let main_hwnd = state().lock().unwrap().hwnd;
+                    find_city_online(main_hwnd, q);
                     return;
                 }
             }
@@ -1403,6 +1528,29 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                 LRESULT(0)
             }
             WM_ERASEBKGND => LRESULT(1),
+            WM_CITYFOUND => {
+                let raw = lparam.0 as *mut Custom;
+                if raw.is_null() {
+                    let _ = MessageBoxW(None, w!("Cidade não encontrada."), w!("Relógio"), MB_OK | MB_ICONINFORMATION);
+                } else {
+                    let city = *Box::from_raw(raw);
+                    let mut st = state().lock().unwrap();
+                    let idx = match st.custom.iter().position(|c| c.name == city.name && c.tz == city.tz) {
+                        Some(i) => CUSTOM0 + i as i32,
+                        None => {
+                            st.custom.push(city);
+                            CUSTOM0 + (st.custom.len() - 1) as i32
+                        }
+                    };
+                    if !st.world.contains(&idx) {
+                        st.world.push(idx);
+                        save(&st);
+                    }
+                    drop(st);
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+                LRESULT(0)
+            }
             WM_SIZE => {
                 let st = state().lock().unwrap();
                 if let Some(rt) = &st.rt {
@@ -1643,7 +1791,8 @@ fn main() -> windows::core::Result<()> {
             None,
             HINSTANCE(instance.0),
             None,
-        )?;
+        )?; 
+        state().lock().unwrap().hwnd = hwnd;
         let _ = SetTimer(hwnd, 1, 50, None);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {

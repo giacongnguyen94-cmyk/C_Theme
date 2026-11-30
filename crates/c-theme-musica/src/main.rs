@@ -10,14 +10,13 @@
 // (title / artist / album / duration / track) and real album art from
 // `IShellItemImageFactory`.
 //
-// Honest gaps vs. the original: playback uses classic Windows MCI
-// (`mciSendStringW`: open / play / pause / resume / seek / status /
-// setaudio volume) instead of the WinRT `Windows.Media.Playback`
-// `MediaPlayer` — the WinRT media pipeline is not portable in this pass.
-// MCI plays the formats the system has codecs for (mp3, wav, m4a, wma);
-// flac/ogg/opus may fail to open on a stock system. The System Media
-// Transport Controls integration (SMTC thumbnails / next/prev commands)
-// is not ported.
+// Playback is the real WinRT `Windows.Media.Playback` `MediaPlayer`
+// (as in the C++ original): `MediaSource::CreateFromUri` +
+// `MediaPlaybackItem` with music display properties, `Play`/`Pause`,
+// `PlaybackSession` position/duration/seek, `Volume`, `MediaEnded` and
+// the SMTC command manager (next/prev) posting back to the window.
+// `MediaPlayer` plays every format the system Media Foundation pipeline
+// supports (mp3, m4a, flac, wav, aac, ogg, wma, opus), unlike MCI.
 
 #![windows_subsystem = "windows"]
 #![allow(non_snake_case)]
@@ -26,7 +25,15 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::os::windows::fs::MetadataExt;
 use std::sync::{Mutex, OnceLock};
-use windows::core::{w, PCWSTR};
+use windows::core::{w, HSTRING, PCWSTR};
+use windows::Foundation::{TimeSpan, TypedEventHandler, Uri};
+use windows::Media::Core::MediaSource;
+use windows::Media::Playback::{
+    MediaPlaybackCommandManagerNextReceivedEventArgs,
+    MediaPlaybackCommandManagerPreviousReceivedEventArgs, MediaPlaybackItem, MediaPlaybackState,
+    MediaPlayer,
+};
+use windows::Media::MediaPlaybackType;
 use windows::Win32::Foundation::{BOOL, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
@@ -34,7 +41,6 @@ use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::Media::Multimedia::mciSendStringW;
 use windows::Win32::Storage::EnhancedStorage::*;
 use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
 use windows::Win32::System::DataExchange::*;
@@ -54,8 +60,12 @@ const TB: f32 = 52.0;
 const ROWH: f32 = 28.0;
 const WM_SCAN: u32 = WM_APP + 3;
 const WM_ART: u32 = WM_APP + 4;
-const MM_MCINOTIFY: u32 = 0x3B9;
-const MCI_NOTIFY_SUCCESSFUL: usize = 1;
+/// Posted by the `MediaPlayer.MediaEnded` handler (replaces MCI's
+/// `MM_MCINOTIFY`).
+const WM_ENDED: u32 = WM_APP + 5;
+/// Posted by the SMTC command-manager Next/Previous handlers.
+const WM_SMTC_NEXT: u32 = WM_APP + 6;
+const WM_SMTC_PREV: u32 = WM_APP + 7;
 const COPYDATA_MUSICA: usize = 0x4D555343;
 
 #[derive(Clone)]
@@ -120,7 +130,9 @@ struct State {
     art_asked: HashSet<String>,
     hits: Vec<Hit>,
     playing: bool,
-    mci_open: bool,
+    player_open: bool,
+    /// The WinRT `MediaPlayer` (created lazily by `ensure_player`).
+    player: Option<MediaPlayer>,
     pos_ms: u64,
     len_ms: u64,
     hwnd_raw: isize,
@@ -168,7 +180,8 @@ impl State {
             art_asked: HashSet::new(),
             hits: Vec::new(),
             playing: false,
-            mci_open: false,
+            player_open: false,
+            player: None,
             pos_ms: 0,
             len_ms: 0,
             hwnd_raw: 0,
@@ -248,63 +261,175 @@ fn matches(q: &str, a: &str) -> bool {
     q.is_empty() || lo(a).contains(&lo(q))
 }
 
-// ---------- MCI playback engine ----------
+// ---------- WinRT MediaPlayer playback engine ----------
+//
+// Mirrors the C++ (`src/musica/main.cpp`): one global `MediaPlayer`,
+// `MediaPlaybackItem` per song with music display properties, SMTC
+// command manager, `MediaEnded` → `WM_ENDED`.
 
-fn mci_cmd(cmd: &str) -> u32 {
-    let c = w16z(cmd);
-    unsafe { mciSendStringW(PCWSTR(c.as_ptr()), None, HWND::default()) }
+fn player() -> Option<MediaPlayer> {
+    state().lock().unwrap().player.clone()
 }
-fn mci_query(cmd: &str) -> String {
-    let c = w16z(cmd);
-    let mut buf = [0u16; 64];
-    unsafe {
-        let _ = mciSendStringW(PCWSTR(c.as_ptr()), Some(&mut buf), HWND::default());
+
+/// Create the player on first use (volume + `MediaEnded` + SMTC
+/// next/prev, all posting back to `hwnd`), or return the existing one.
+fn ensure_player(hwnd: HWND) -> Option<MediaPlayer> {
+    if let Some(p) = player() {
+        return Some(p);
     }
-    let n = buf.iter().position(|&x| x == 0).unwrap_or(buf.len());
-    String::from_utf16_lossy(&buf[..n])
+    let p = MediaPlayer::new().ok()?;
+    let vol = state().lock().unwrap().volume as f64;
+    let _ = p.SetVolume(vol);
+    // `HWND` wraps `*mut c_void` and is not `Send`; WinRT event
+    // handlers must be `Send`, so capture the raw value instead.
+    let h = hwnd.0 as isize;
+    let _ = p.MediaEnded(&TypedEventHandler::new(move |_, _| {
+        unsafe {
+            let _ = PostMessageW(HWND(h as *mut core::ffi::c_void), WM_ENDED, WPARAM(0), LPARAM(0));
+        }
+        Ok(())
+    }));
+    if let Ok(cm) = p.CommandManager() {
+        if let Ok(b) = cm.NextBehavior() {
+            let _ = b.SetEnablingRule(windows::Media::Playback::MediaCommandEnablingRule::Always);
+        }
+        if let Ok(b) = cm.PreviousBehavior() {
+            let _ = b.SetEnablingRule(windows::Media::Playback::MediaCommandEnablingRule::Always);
+        }
+        let h = hwnd.0 as isize;
+        let _ = cm.NextReceived(&TypedEventHandler::new(
+            move |_: &Option<windows::Media::Playback::MediaPlaybackCommandManager>, a: &Option<MediaPlaybackCommandManagerNextReceivedEventArgs>| {
+            if let Some(a) = a {
+                let _ = a.SetHandled(true);
+            }
+            unsafe {
+                let _ = PostMessageW(HWND(h as *mut core::ffi::c_void), WM_SMTC_NEXT, WPARAM(0), LPARAM(0));
+            }
+            Ok(())
+        }));
+        let h = hwnd.0 as isize;
+        let _ = cm.PreviousReceived(&TypedEventHandler::new(
+            move |_: &Option<windows::Media::Playback::MediaPlaybackCommandManager>, a: &Option<MediaPlaybackCommandManagerPreviousReceivedEventArgs>| {
+            if let Some(a) = a {
+                let _ = a.SetHandled(true);
+            }
+            unsafe {
+                let _ = PostMessageW(HWND(h as *mut core::ffi::c_void), WM_SMTC_PREV, WPARAM(0), LPARAM(0));
+            }
+            Ok(())
+        }));
+    }
+    state().lock().unwrap().player = Some(p.clone());
+    Some(p)
 }
-fn mci_close() {
-    let _ = mci_cmd("close musica");
+
+fn player_close() {
+    if let Some(p) = player() {
+        let _ = p.Pause();
+        // Detach the source so the pipeline releases the file.
+        let _ = p.SetSource(None);
+    }
     let mut st = state().lock().unwrap();
-    st.mci_open = false;
+    st.player_open = false;
     st.playing = false;
 }
-fn mci_set_volume() {
-    let v = (state().lock().unwrap().volume * 1000.0).round() as i32;
-    let _ = mci_cmd(&format!("setaudio musica volume to {}", v.clamp(0, 1000)));
+
+fn player_set_volume() {
+    if let Some(p) = player() {
+        let v = state().lock().unwrap().volume as f64;
+        let _ = p.SetVolume(v.clamp(0.0, 1.0));
+    }
+}
+
+/// Current position in ms (0 when nothing is loaded).
+fn player_pos_ms() -> u64 {
+    let Some(p) = player() else { return 0 };
+    let Ok(s) = p.PlaybackSession() else { return 0 };
+    let Ok(t) = s.Position() else { return 0 };
+    (t.Duration.max(0) / 10_000) as u64
+}
+
+/// Natural duration in ms (0 when unknown).
+fn player_len_ms() -> u64 {
+    let Some(p) = player() else { return 0 };
+    let Ok(s) = p.PlaybackSession() else { return 0 };
+    let Ok(t) = s.NaturalDuration() else { return 0 };
+    (t.Duration.max(0) / 10_000) as u64
+}
+
+fn player_playing() -> bool {
+    let Some(p) = player() else { return false };
+    p.PlaybackSession()
+        .map(|s| s.PlaybackState().map(|st| st == MediaPlaybackState::Playing).unwrap_or(false))
+        .unwrap_or(false)
+}
+
+fn player_seek(ms: u64) {
+    if let Some(p) = player() {
+        if let Ok(s) = p.PlaybackSession() {
+            let _ = s.SetPosition(TimeSpan { Duration: (ms as i64).saturating_mul(10_000) });
+        }
+    }
+}
+
+/// `Item(s)` from the C++: a `MediaPlaybackItem` with the music display
+/// properties (title / artist / album) for the SMTC / Now Playing UI.
+fn playback_item(s: &Song) -> Option<MediaPlaybackItem> {
+    let uri = format!("file:///{}", s.path.replace('\\', "/"));
+    let uri = Uri::CreateUri(&HSTRING::from(uri)).ok()?;
+    let src = MediaSource::CreateFromUri(&uri).ok()?;
+    let item = MediaPlaybackItem::Create(&src).ok()?;
+    if let Ok(dp) = item.GetDisplayProperties() {
+        let _ = dp.SetType(MediaPlaybackType::Music);
+        if let Ok(mp) = dp.MusicProperties() {
+            let _ = mp.SetTitle(&HSTRING::from(&s.title));
+            let _ = mp.SetArtist(&HSTRING::from(&s.artist));
+            let _ = mp.SetAlbumTitle(&HSTRING::from(&s.album));
+        }
+        let _ = item.ApplyDisplayProperties(&dp);
+    }
+    Some(item)
 }
 
 fn play_index(hwnd: HWND, pos: i32) {
-    let (path, title, artist) = {
+    let (song, title, artist) = {
         let st = state().lock().unwrap();
         if pos < 0 || pos as usize >= st.queue.len() {
             return;
         }
-        let s = &st.songs[st.queue[pos as usize]];
-        (s.path.clone(), s.title.clone(), s.artist.clone())
+        let s = st.songs[st.queue[pos as usize]].clone();
+        (s.clone(), s.title.clone(), s.artist.clone())
     };
-    mci_close();
-    let esc = path.replace('"', "");
-    if mci_cmd(&format!("open \"{}\" alias musica", esc)) != 0 {
+    if ensure_player(hwnd).is_none() {
+        return;
+    }
+    let Some(item) = playback_item(&song) else { return };
+    player_close();
+    // `player_close` only detaches the source; the player object stays.
+    let Some(p) = player() else { return };
+    // `MediaPlayer.Source` is an `IMediaPlaybackSource`; cast the item.
+    let src = match windows::core::Interface::cast::<windows::Media::Playback::IMediaPlaybackSource>(&item) {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    if p.SetSource(Some(&src)).is_err() {
         return;
     }
     {
         let mut st = state().lock().unwrap();
-        st.mci_open = true;
+        st.player_open = true;
         st.pos = pos;
         st.pos_ms = 0;
         st.len_ms = 0;
     }
-    mci_set_volume();
-    let c = w16z("play musica notify");
-    unsafe {
-        let _ = mciSendStringW(PCWSTR(c.as_ptr()), None, hwnd);
+    player_set_volume();
+    if p.Play().is_err() {
+        return;
     }
     {
         let mut st = state().lock().unwrap();
         st.playing = true;
-        let len: u64 = mci_query("status musica length").parse().unwrap_or(0);
-        st.len_ms = len;
+        st.len_ms = player_len_ms();
     }
     let t = w16z(&format!("{} — {}", title, artist));
     unsafe {
@@ -325,16 +450,16 @@ fn toggle_play(hwnd: HWND) {
         }
         return;
     }
-    let playing = state().lock().unwrap().playing;
-    if playing {
-        let _ = mci_cmd("pause musica");
+    if player_playing() {
+        if let Some(p) = player() {
+            let _ = p.Pause();
+        }
         state().lock().unwrap().playing = false;
     } else {
-        let c = w16z("play musica notify");
-        unsafe {
-            let _ = mciSendStringW(PCWSTR(c.as_ptr()), None, hwnd);
+        if let Some(p) = ensure_player(hwnd) {
+            let _ = p.Play();
+            state().lock().unwrap().playing = true;
         }
-        state().lock().unwrap().playing = true;
     }
     invalidate(hwnd);
 }
@@ -352,7 +477,9 @@ fn next_track(hwnd: HWND, d: i32) {
         if repeat == 1 {
             p = 0;
         } else {
-            let _ = mci_cmd("pause musica");
+            if let Some(pl) = player() {
+                let _ = pl.Pause();
+            }
             state().lock().unwrap().playing = false;
             invalidate(hwnd);
             return;
@@ -1202,11 +1329,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, m: u32, w: WPARAM, l: LPARAM) -> 
         WM_TIMER => {
             let (open, playing) = {
                 let st = state().lock().unwrap();
-                (st.mci_open, st.playing)
+                (st.player_open, st.playing)
             };
             if open && playing {
-                let pos: u64 = mci_query("status musica position").parse().unwrap_or(0);
-                let len: u64 = mci_query("status musica length").parse().unwrap_or(0);
+                let pos = player_pos_ms();
+                let len = player_len_ms();
                 let mut st = state().lock().unwrap();
                 st.pos_ms = pos;
                 if len > 0 {
@@ -1269,15 +1396,26 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, m: u32, w: WPARAM, l: LPARAM) -> 
             invalidate(hwnd);
             LRESULT(0)
         }
-        MM_MCINOTIFY => {
-            if w.0 == MCI_NOTIFY_SUCCESSFUL {
-                let repeat = state().lock().unwrap().repeat;
-                if repeat == 2 {
-                    let pos = state().lock().unwrap().pos;
-                    play_index(hwnd, pos);
-                } else {
-                    next_track(hwnd, 1);
-                }
+        WM_ENDED => {
+            let repeat = state().lock().unwrap().repeat;
+            if repeat == 2 {
+                let pos = state().lock().unwrap().pos;
+                play_index(hwnd, pos);
+            } else {
+                next_track(hwnd, 1);
+            }
+            LRESULT(0)
+        }
+        WM_SMTC_NEXT => {
+            next_track(hwnd, 1);
+            LRESULT(0)
+        }
+        WM_SMTC_PREV => {
+            let pos_s = state().lock().unwrap().pos_ms as f64 / 1000.0;
+            if pos_s > 3.0 {
+                player_seek(0);
+            } else {
+                next_track(hwnd, -1);
             }
             LRESULT(0)
         }
@@ -1408,9 +1546,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, m: u32, w: WPARAM, l: LPARAM) -> 
                         1 => {
                             let pos_s = state().lock().unwrap().pos_ms as f64 / 1000.0;
                             if pos_s > 3.0 {
-                                let _ = mci_cmd("seek musica to 0");
-                                let c = w16z("play musica notify");
-                                let _ = mciSendStringW(PCWSTR(c.as_ptr()), None, hwnd);
+                                player_seek(0);
                             } else {
                                 next_track(hwnd, -1);
                             }
@@ -1427,16 +1563,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, m: u32, w: WPARAM, l: LPARAM) -> 
                         if len > 0 {
                             let f = ((x - hit.r.left) / (hit.r.right - hit.r.left)).clamp(0.0, 1.0);
                             let ms = (f as f64 * len as f64) as u64;
-                            let _ = mci_cmd(&format!("seek musica to {}", ms));
-                            let c = w16z("play musica notify");
-                            let _ = mciSendStringW(PCWSTR(c.as_ptr()), None, hwnd);
+                            player_seek(ms);
                             state().lock().unwrap().pos_ms = ms;
                         }
                     }
                     7 => {
                         let v = ((x - hit.r.left - 4.0) / (hit.r.right - hit.r.left - 8.0)).clamp(0.0, 1.0);
                         state().lock().unwrap().volume = v;
-                        mci_set_volume();
+                        player_set_volume();
                     }
                     _ => continue,
                 }
@@ -1459,13 +1593,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, m: u32, w: WPARAM, l: LPARAM) -> 
                     let mut st = state().lock().unwrap();
                     st.volume = (st.volume + 0.1).min(1.0);
                     drop(st);
-                    mci_set_volume();
+                    player_set_volume();
                 }
                 v if ctrl && v == VK_DOWN.0 as u32 => {
                     let mut st = state().lock().unwrap();
                     st.volume = (st.volume - 0.1).max(0.0);
                     drop(st);
-                    mci_set_volume();
+                    player_set_volume();
                 }
                 v if ctrl && v == 87 => {
                     let _ = DestroyWindow(hwnd);
@@ -1512,7 +1646,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, m: u32, w: WPARAM, l: LPARAM) -> 
             LRESULT(0)
         }
         WM_CLOSE => {
-            mci_close();
+            player_close();
             let _ = DestroyWindow(hwnd);
             LRESULT(0)
         }
@@ -1620,6 +1754,9 @@ fn main() -> windows::core::Result<()> {
         layout_search(hwnd);
         build_rows();
         start_scan(hwnd);
+        // Create the WinRT player now so SMTC / volume exist before the
+        // first song is played.
+        let _ = ensure_player(hwnd);
         let _ = SetTimer(hwnd, 1, 500, None);
         let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
         if !arg.is_empty() {

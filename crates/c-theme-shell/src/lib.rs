@@ -13,8 +13,8 @@
 //! | `apps.cpp` | `apps` | ported (dock list, icons, launch) |
 //! | `atalhos.cpp` | `atalhos` | partial (jump lists stubbed, WinRT media stubbed) |
 //! | `atualizacao.cpp` | `atualizacao` | stub (WinRT toast) |
-//! | `backdrop.cpp` | `backdrop`, `vidro_wuc` | settings/state ported; WinRT Composition stubbed |
-//! | `barras.cpp` | `barras` | stub |
+//! | `backdrop.cpp` | `backdrop`, `vidro_wuc` | settings/state ported; WinRT Composition real (Compositor + DesktopWindowTarget + host-backdrop brush; GaussianBlur/Saturation effect-graph frost not ported) |
+//! | `barras.cpp` | `barras` | watcher thread real (WinEvent hooks + EnumWindows sweeps + timers); strip windows/D2D paint not ported |
 //! | `bloqueio.cpp` | `bloqueio` | stub (lock-screen paint / PBKDF2) |
 //! | `boot.cpp` | `boot` | stub (splash paint) |
 //! | `brilho.cpp` | `brilho` | stub (WMI brightness watcher) |
@@ -26,7 +26,7 @@
 //! | `encaixe.cpp` | `encaixe` | ported (snap) |
 //! | `espacos.cpp` | `espacos` | window scaffolding ported; paint stubbed |
 //! | `foto.cpp` | `foto` | ported (PrintWindow capture) |
-//! | `fotogpu.cpp` | `fotogpu` | stub (WinRT GraphicsCapture) |
+//! | `fotogpu.cpp` | `fotogpu` | ported (WinRT GraphicsCapture: item/pool/session + DComp surface copy) |
 //! | `genio.cpp` | `genio` | stub (genie minimise effect) |
 //! | `ilha.cpp` | `ilha` | window scaffolding ported; paint stubbed |
 //! | `indice.cpp` | `indice` | ported (search over `indice.db`) |
@@ -64,7 +64,7 @@
 //! | `tray.cpp` | `tray` | partial (tray icon bookkeeping) |
 //! | `ui.cpp` | `ui` | ported (D2D/DWrite/GPU surfaces, image helpers) |
 //! | `verde.cpp` | `verde` | ported (green-button tiling menu) |
-//! | `vidro_wuc.h` | `vidro_wuc` | stub (WinRT Composition backdrop) |
+//! | `vidro_wuc.h` | `vidro_wuc` | ported (real Compositor/Frost via `backdrop`; effect-graph frost not ported) |
 //! | `voz.cpp` | `voz` | stub (speech recognition) |
 //! | `widgets.cpp` | `widgets` | window scaffolding ported; paint stubbed |
 //! | `src/menu/context_menu.cpp` | `context_menu` | ported (shell context-menu plumbing); paint stubbed |

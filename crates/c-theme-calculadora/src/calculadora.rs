@@ -26,7 +26,7 @@ pub enum Modo {
 }
 
 /// `enum KeyId` do C++ (os dígitos 0–15 são `KeyId::Digito(n)`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum KeyId {
     Digito(u8),
     Ponto,

@@ -6,14 +6,17 @@ bằng C++ (Win32 / Direct2D / DWM) — sang **Rust** dùng crate `windows`.
 Gốc C++: `~/workspace/code/C_Theme` — xem thêm tại
 https://github.com/giacongnguyen94-cmyk/C_Theme
 
-> **Trạng thái trung thực (cập nhật 2026-11-30, pass 2):** khung cửa sổ Win32
+> **Trạng thái trung thực (cập nhật 2026-11-30, pass 3):** khung cửa sổ Win32
 > và vòng lặp message của từng app đã được viết thật bằng crate `windows`,
-> và scene Direct2D riêng của từng app nay cũng đã implement thật (dữ liệu
-> thật + tương tác thật — xem `COVERAGE.md`). Còn 7 điểm `unimplemented!()`
-> thật (bluetooth/wifi-connect của ajustes, editor ảnh của fotos, rich-text
-> của notas, overlay title-bar của titulos, context menu của menu-teste),
-> cộng 53 stub `#[cfg(not(windows))]` có chủ đích mà nhánh Windows của
-> chúng đã là implementation thật. Release build đã link thành công trên
+> scene Direct2D riêng của từng app cũng đã implement thật (dữ liệu
+> thật + tương tác thật), và cả 7 điểm `unimplemented!()` thật còn lại
+> từ pass 2 nay đã fix xong (bluetooth/wifi-connect, editor ảnh WIC,
+> rich-text notas, overlay title-bar, context menu Explorer, các
+> subsystem của shell, phát nhạc WinRT MediaPlayer, render PDF,
+> autostart/file associations — xem `COVERAGE.md`). Chỉ còn 53 stub
+> `#[cfg(not(windows))]` có chủ đích mà nhánh Windows của chúng đã là
+> implementation thật, nên không còn `unimplemented!()` nào chạm tới
+> được trên bản build Windows. Release build đã link thành công trên
 > Linux bằng rust-lld + thư viện Windows SDK từ xwin (27 exe + 3 dll),
 > nhưng chưa có máy Windows thật để chạy thử — xem `COVERAGE.md`.
 
@@ -47,15 +50,14 @@ https://github.com/giacongnguyen94-cmyk/C_Theme
 
 ## Chưa xong / vẫn là stub
 
-- 7 điểm `unimplemented!()` thật (xem `COVERAGE.md`): bluetooth +
-  wifi-connect của ajustes, editor ảnh của fotos, rich-text của notas,
-  overlay title-bar của titulos, context menu (`Show`/`DumpToLog`)
-  của menu-teste — menu ngữ cảnh Explorer đầy đủ
-  (`src/menu/context_menu.cpp`, 1.572 dòng) chưa được port nguyên khối.
-- Shell (64 file) và Finder (15 file): đã viết thật bằng crate `windows`
-  (mọi hàm public trong `shell.h` / `finder.h` đều có mặt), chỉ còn một
-  số subsystem là no-op có ghi rõ lý do (watcher thread của barras,
-  AI backend của siri, GraphicsCapture của fotogpu...) — xem `COVERAGE.md`.
+- Không còn `unimplemented!()` nào chạm tới được trên bản build
+  Windows — chỉ còn 53 stub `#[cfg(not(windows))]` có chủ đích.
+  Một số phần vẫn là bản rút gọn có ghi rõ trong `COVERAGE.md`:
+  renderer kính liquid-glass của menu ngữ cảnh (menu hiện là popup
+  Win32 native với cùng item/lệnh thật), strip overlay + vẽ Direct2D
+  của barras, effect-graph frost của vidro_wuc, style của notas chưa
+  lưu xuống đĩa và chưa vẽ lên canvas Direct2D, thumbnail của lưới
+  thư viện fotos, autostart dùng Run key thay cho Task Scheduler.
 - Chưa chạy thử trên máy Windows thật: các binary đã link thành công
   (rust-lld + xwin) nhưng chưa được chạy; cần chạy `.\build.ps1` trên
   Windows để xác nhận runtime.
@@ -95,15 +97,13 @@ Chạy test của các crate đã port xong:
 cargo test -p c-theme-comum -p c-theme-calculadora -p c-theme-idioma
 ```
 
-## Kiểm chứng (Verification) — 2026-11-30, kết quả thật
+## Kiểm chứng (Verification) — 2026-11-30, kết quả thật (pass 3)
 
 - `cargo test -p c-theme-comum -p c-theme-calculadora -p c-theme-idioma`:
   **162/162 passed** (calculadora 54, comum 94 — 23 cũ + 71 mới, idioma 14).
 - `cargo check --target x86_64-pc-windows-msvc` (toàn workspace):
-  **0 lỗi** (còn warning, hầu hết là unused import — không nghiêm
-  trọng). Đã kiểm tra riêng từng crate trong cả 28 crate, vì một lần
-  `cargo check` toàn workspace chỉ hiện một phần các crate lỗi mỗi lần
-  chạy (cached diagnostics).
+  **0 lỗi** (29 crate, còn warning, hầu hết là unused import — không
+  nghiêm trọng).
 - `cargo build --release` / `.\build.ps1` trên Windows: **đã link thành công
   trên Linux** bằng rust-lld + thư viện Windows SDK thật từ xwin
   (27 exe + 3 dll, đều là PE32+ x86-64) — nhưng chưa chạy thử trên máy
@@ -119,16 +119,19 @@ written in C++ (Win32 / Direct2D / DWM) — to **Rust** using the `windows` crat
 Original C++: `~/workspace/code/C_Theme` — also at
 https://github.com/giacongnguyen94-cmyk/C_Theme
 
-> **Honest status (updated 2026-11-30, pass 2):** each app's Win32 window
-> shell and message loop are real, written with the `windows` crate, and
-> each app's own Direct2D scene is now also implemented for real (real
-> data + real interaction — see `COVERAGE.md`). 7 real `unimplemented!()`
-> points remain (ajustes bluetooth/wifi-connect, fotos photo editor,
-> notas rich-text, titulos title-bar overlay, menu-teste context menu),
-> plus 53 intentional `#[cfg(not(windows))]` stubs whose Windows branch
-> is a real implementation. The release build linked successfully on
-> Linux with rust-lld + real Windows SDK libs from xwin (27 exe + 3 dll),
-> but no binary has been run on a real Windows machine yet.
+> **Honest status (updated 2026-11-30, pass 3):** each app's Win32 window
+> shell and message loop are real, written with the `windows` crate, each
+> app's own Direct2D scene is implemented for real (real data + real
+> interaction), and all 7 real `unimplemented!()` points left from pass 2
+> are now fixed (bluetooth/wifi-connect, WIC photo editor, notas
+> rich-text, title-bar overlay, Explorer context menu, shell subsystems,
+> WinRT MediaPlayer playback, PDF rendering, autostart/file associations
+> — see `COVERAGE.md`). Only the 53 intentional `#[cfg(not(windows))]`
+> stubs remain, whose Windows branch is a real implementation, so no
+> `unimplemented!()` is reachable on a Windows build. The release build
+> linked successfully on Linux with rust-lld + real Windows SDK libs from
+> xwin (27 exe + 3 dll), but no binary has been run on a real Windows
+> machine yet.
 
 ## What is converted
 
@@ -146,14 +149,14 @@ https://github.com/giacongnguyen94-cmyk/C_Theme
 
 ## What is still a stub / not started
 
-- 7 real `unimplemented!()` points (see `COVERAGE.md`): ajustes bluetooth +
-  wifi-connect, fotos photo editor, notas rich-text, titulos title-bar
-  overlay, menu-teste context menu (`Show`/`DumpToLog`) — the full
-  Explorer context menu (`src/menu/context_menu.cpp`, 1,572 lines) has
-  not been ported as a whole.
-- Shell (64 files) and Finder (15 files): written for real with the
-  `windows` crate (every public function from `shell.h` / `finder.h`
-  exists); only a few subsystems remain documented no-ops — see `COVERAGE.md`.
+- No `unimplemented!()` is reachable on a Windows build — only the 53
+  intentional `#[cfg(not(windows))]` stubs remain. Some parts are still
+  reduced-scope implementations, documented in `COVERAGE.md`: the
+  liquid-glass renderer of the context menu (the menu shown is the
+  native Win32 popup with the same items/commands), the barras title
+  strip paint, the vidro_wuc frost effect-graph, notas styles not yet
+  persisted to disk or drawn on the Direct2D canvas, fotos library
+  thumbnails, autostart via the Run key instead of Task Scheduler.
 - Not run on a real Windows machine yet: the binaries linked successfully
   (rust-lld + xwin) but have not been executed; run `.\build.ps1` on
   Windows to confirm runtime behaviour.
@@ -193,15 +196,13 @@ Run the tests of the ported crates:
 cargo test -p c-theme-comum -p c-theme-calculadora -p c-theme-idioma
 ```
 
-## Verification — 2026-11-30, real results
+## Verification — 2026-11-30, real results (pass 3)
 
 - `cargo test -p c-theme-comum -p c-theme-calculadora -p c-theme-idioma`:
   **162/162 passed** (calculadora 54, comum 94 — 23 old + 71 new, idioma 14).
 - `cargo check --target x86_64-pc-windows-msvc` (whole workspace):
-  **0 errors** (warnings remain, almost all unused imports —
-  non-fatal). Each of the 28 crates was also checked individually,
-  because one workspace `cargo check` run only surfaces a subset of
-  failing crates per run (cached diagnostics).
+  **0 errors** (29 crates; warnings remain, almost all unused imports —
+  non-fatal).
 - `cargo build --release` / `.\build.ps1` on Windows: **linked successfully
   on Linux** with rust-lld + real Windows SDK libs from xwin (27 exe +
   3 dll, all PE32+ x86-64) — but not yet run on a real Windows machine,

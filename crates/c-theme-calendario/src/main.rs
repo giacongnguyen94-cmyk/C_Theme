@@ -11,8 +11,12 @@
 //! `C\tid\tname\tcolor\ton`).
 //!
 //! Gaps vs the original (kept honest, not faked):
-//! - No holiday download (WinHttp holiday service + `H` lines): the
-//!   "Feriados" calendar is not created.
+//! - Holiday download is real (WinHttp to `date.nager.at`, the
+//!   Nager.Date public-holidays API, cached in
+//!   `%APPDATA%\Shell\feriados.txt` as `H` lines, shown as the
+//!   "Feriados" calendar, exactly like `RequestHolidays()` in
+//!   `src/calendario/main.cpp`); the country comes from
+//!   `GetUserDefaultGeoName`.
 //! - No drag-to-create / drag-to-move events and no event editor sheet:
 //!   new events are created by typing in the sidebar box and pressing
 //!   Enter (all-day, on the selected day); Delete removes the selected
@@ -21,16 +25,18 @@
 //! - No first-day-of-week locale setting; weeks start on Sunday.
 
 use std::cell::UnsafeCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{BOOL, HINSTANCE, HWND, LPARAM, LRESULT, RECT, SYSTEMTIME, WPARAM};
+use windows::Win32::Globalization::GetUserDefaultGeoName;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
+use windows::Win32::Networking::WinHttp::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -39,6 +45,11 @@ const CLASS_NAME: PCWSTR = w!("CThemeCalendario");
 const WINDOW_TITLE: PCWSTR = w!("Calendario");
 const WIDTH: i32 = 1024;
 const HEIGHT: i32 = 640;
+
+/// "Feriados" calendar id, as in the C++ (`HOL_CAL = -5`).
+const HOL_CAL: i32 = -5;
+/// `WM_HOLIDAYS` from the C++ (`WM_APP + 6`).
+const WM_HOLIDAYS: u32 = WM_APP + 6;
 
 const SIDE: f32 = 220.0;
 const TB: f32 = 56.0;
@@ -204,6 +215,17 @@ struct UiState {
     new_focus: bool,
     search: String,
     search_focus: bool,
+    /// ISO country code for holidays (`GetUserDefaultGeoName`, as
+    /// in the C++; empty = holidays unavailable).
+    hol_cc: String,
+    /// Whether the "Feriados" calendar is shown (`S\tferiados` line).
+    hol_on: bool,
+    /// Years already fetched (or in flight) from the holiday API.
+    hol_years: HashSet<i32>,
+    /// Next holiday event id (negative, counting down from -1000,
+    /// as in the C++ `g_holNextId`); holiday events are never saved
+    /// to `calendario.txt`.
+    hol_next_id: i32,
 }
 
 impl UiState {
@@ -236,7 +258,14 @@ impl UiState {
         let dir = data_dir();
         let _ = std::fs::create_dir_all(&dir);
         let mut out = String::new();
+        // The "Feriados" on/off state, as in the C++ (`S\tferiados`).
+        out.push_str(&format!("S\tferiados\t{}\n", if self.hol_on { 1 } else { 0 }));
         for c in &self.cals {
+            // The "Feriados" calendar itself is derived from the
+            // country, not persisted (as in the C++).
+            if c.id == HOL_CAL {
+                continue;
+            }
             out.push_str(&format!(
                 "C\t{}\t{}\t{}\t{}\n",
                 c.id,
@@ -246,6 +275,11 @@ impl UiState {
             ));
         }
         for e in &self.events {
+            // Holiday events (negative ids) live only in the
+            // `feriados.txt` cache, never in `calendario.txt`.
+            if e.id < 0 {
+                continue;
+            }
             out.push_str(&format!(
                 "E\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
                 e.id,
@@ -266,7 +300,9 @@ impl UiState {
         };
         for line in text.lines() {
             let f: Vec<&str> = line.split('\t').collect();
-            if f.len() >= 5 && f[0] == "C" {
+            if f.len() >= 3 && f[0] == "S" && f[1] == "feriados" {
+                self.hol_on = f[2] != "0";
+            } else if f.len() >= 5 && f[0] == "C" {
                 if let (Ok(id), Ok(color)) = (f[1].parse(), f[3].parse()) {
                     self.cals.push(Cal { id, name: unesc(f[2]), color, on: f[4] == "1" });
                     self.next_id = self.next_id.max(id + 1);
@@ -313,6 +349,275 @@ fn hwnd() -> HWND {
 fn invalidate() {
     unsafe {
         let _ = InvalidateRect(hwnd(), None, BOOL::from(false));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// holidays — port of `RequestHolidays` / `HolidaysArrived` /
+// `LoadHolidayCache` in `src/calendario/main.cpp` (Nager.Date
+// `GET /api/v3/PublicHolidays/{year}/{cc}` over WinHttp, cached in
+// `feriados.txt` as `H` lines).
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct HolDay {
+    y: i64,
+    m: u32,
+    d: u32,
+    name: String,
+}
+
+fn hol_file() -> std::path::PathBuf {
+    data_dir().join("feriados.txt")
+}
+
+fn add_holiday(st: &mut UiState, hd: &HolDay) {
+    let start = days_from_civil(hd.y, hd.m, hd.d) * 1440;
+    if st.events.iter().any(|e| e.cal == HOL_CAL && e.start == start && e.title == hd.name) {
+        return;
+    }
+    let id = st.hol_next_id;
+    st.hol_next_id -= 1;
+    st.events.push(Ev {
+        id,
+        start,
+        end: start + 1440,
+        all_day: true,
+        title: hd.name.clone(),
+        color: 1,
+        notes: String::new(),
+        cal: HOL_CAL,
+    });
+}
+
+fn load_holiday_cache(st: &mut UiState) {
+    let Ok(text) = std::fs::read_to_string(hol_file()) else {
+        return;
+    };
+    for line in text.lines() {
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.len() < 5 || f[0] != "H" || f[1] != st.hol_cc {
+            continue;
+        }
+        let Ok(year) = f[2].parse::<i32>() else {
+            continue;
+        };
+        st.hol_years.insert(year);
+        let Ok(v) = f[3].parse::<i64>() else {
+            continue;
+        };
+        if v > 0 {
+            add_holiday(
+                st,
+                &HolDay { y: v / 10000, m: ((v / 100) % 100) as u32, d: (v % 100) as u32, name: unesc(f[4]) },
+            );
+        }
+    }
+}
+
+/// Read a JSON string value for `"key":"..."` starting the search at
+/// `from`; returns the decoded value and the index just past the
+/// closing quote. Handles `\uXXXX` escapes like the C++ `JsonStr`.
+fn json_str(body: &str, from: usize, key: &str) -> Option<(String, usize)> {
+    let pat = format!("\"{}\":\"", key);
+    let start = body[from..].find(&pat)? + from + pat.len();
+    let b = body.as_bytes();
+    let mut out = String::new();
+    let mut i = start;
+    while i < b.len() {
+        match b[i] {
+            b'"' => return Some((out, i + 1)),
+            b'\\' if i + 1 < b.len() => {
+                let c = b[i + 1];
+                if c == b'u' && i + 5 < b.len() {
+                    if let Ok(n) = u32::from_str_radix(&body[i + 2..i + 6], 16) {
+                        if let Some(ch) = char::from_u32(n) {
+                            out.push(ch);
+                        }
+                    }
+                    i += 6;
+                } else {
+                    out.push(if c == b'n' { ' ' } else { c as char });
+                    i += 2;
+                }
+            }
+            _ => {
+                let ch = body[i..].chars().next()?;
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    None
+}
+
+fn http_get_holidays(host: &str, path: &str) -> (u32, String) {
+    unsafe {
+        let ses = WinHttpOpen(
+            w!("C_Theme-Calendar/1.0"),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        );
+        if ses.is_null() {
+            return (0, String::new());
+        }
+        let _ = WinHttpSetTimeouts(ses, 5000, 5000, 8000, 8000);
+        let host_w: Vec<u16> = host.encode_utf16().chain(std::iter::once(0)).collect();
+        let con = WinHttpConnect(ses, PCWSTR(host_w.as_ptr()), 443, 0);
+        if con.is_null() {
+            let _ = WinHttpCloseHandle(ses);
+            return (0, String::new());
+        }
+        let path_w: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+        let req = WinHttpOpenRequest(
+            con,
+            w!("GET"),
+            PCWSTR(path_w.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            std::ptr::null(),
+            WINHTTP_FLAG_SECURE,
+        );
+        if req.is_null() {
+            let _ = WinHttpCloseHandle(con);
+            let _ = WinHttpCloseHandle(ses);
+            return (0, String::new());
+        }
+        let mut status = 0u32;
+        let mut out = Vec::new();
+        if WinHttpSendRequest(req, None, None, 0, 0, 0).is_ok()
+            && WinHttpReceiveResponse(req, std::ptr::null_mut()).is_ok()
+        {
+            let mut sz = std::mem::size_of::<u32>() as u32;
+            let _ = WinHttpQueryHeaders(
+                req,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                PCWSTR::null(),
+                Some(&mut status as *mut u32 as *mut _),
+                &mut sz,
+                std::ptr::null_mut(),
+            );
+            if status == 200 {
+                let mut buf = vec![0u8; 8192];
+                loop {
+                    let mut read: u32 = 0;
+                    if WinHttpReadData(req, buf.as_mut_ptr() as *mut _, buf.len() as u32, &mut read).is_err()
+                        || read == 0
+                    {
+                        break;
+                    }
+                    out.extend_from_slice(&buf[..read as usize]);
+                    if out.len() > 256 * 1024 {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = WinHttpCloseHandle(req);
+        let _ = WinHttpCloseHandle(con);
+        let _ = WinHttpCloseHandle(ses);
+        (status, String::from_utf8_lossy(&out).to_string())
+    }
+}
+
+/// `RequestHolidays(year)` from the C++: fetch the year's public
+/// holidays for the user's country on a background thread and post
+/// the result back as `WM_HOLIDAYS`.
+fn request_holidays(year: i32) {
+    let st = state();
+    if st.hol_cc.is_empty() || !st.hol_on || year < 1970 || st.hol_years.contains(&year) {
+        return;
+    }
+    st.hol_years.insert(year);
+    let cc = st.hol_cc.clone();
+    let haddr = hwnd().0 as usize;
+    std::thread::spawn(move || {
+        let hwnd = HWND(haddr as *mut _);
+        let path = format!("/api/v3/PublicHolidays/{}/{}", year, cc);
+        let (status, body) = http_get_holidays("date.nager.at", &path);
+        let ok = status == 200 && !body.is_empty();
+        let mut list: Vec<HolDay> = Vec::new();
+        if ok {
+            let mut p = 0usize;
+            loop {
+                let Some((d, np)) = json_str(&body, p, "date") else {
+                    break;
+                };
+                if d.len() < 10 {
+                    break;
+                }
+                let Some((n, np2)) = json_str(&body, np, "localName") else {
+                    break;
+                };
+                let (y, m, dd) = (
+                    d[0..4].parse::<i64>().unwrap_or(0),
+                    d[5..7].parse::<u32>().unwrap_or(0),
+                    d[8..10].parse::<u32>().unwrap_or(0),
+                );
+                if y > 0 && (1..=12).contains(&m) && (1..=31).contains(&dd) {
+                    list.push(HolDay { y, m, d: dd, name: n });
+                }
+                p = np2;
+            }
+        }
+        let raw = Box::into_raw(Box::new(list));
+        unsafe {
+            let wp = if ok { year } else { -year };
+            let _ = PostMessageW(hwnd, WM_HOLIDAYS, WPARAM(wp as isize as usize), LPARAM(raw as isize));
+        }
+    });
+}
+
+/// `HolidaysArrived(year, list)` from the C++: on failure drop the
+/// year from the fetched set (so it can be retried); on success
+/// append the holidays to the `feriados.txt` cache and add them as
+/// events of the "Feriados" calendar.
+fn holidays_arrived(year: i32, list: Vec<HolDay>) {
+    let st = state();
+    if year < 0 {
+        st.hol_years.remove(&-year);
+        invalidate();
+        return;
+    }
+    let dir = data_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let mut lines: Vec<String> =
+        std::fs::read_to_string(hol_file()).unwrap_or_default().lines().map(|s| s.to_string()).collect();
+    if lines.is_empty() {
+        lines.push("# Feriados baixados pelo Calendário do C_Theme (Nager.Date): H, país, ano, aaaammdd, nome".to_string());
+    }
+    lines.push(format!("H\t{}\t{}\t0\t", st.hol_cc, year));
+    for hd in &list {
+        lines.push(format!(
+            "H\t{}\t{}\t{:04}{:02}{:02}\t{}",
+            st.hol_cc,
+            year,
+            hd.y,
+            hd.m,
+            hd.d,
+            esc(&hd.name)
+        ));
+    }
+    let _ = std::fs::write(hol_file(), lines.join("\n") + "\n");
+    for hd in &list {
+        add_holiday(st, hd);
+    }
+    invalidate();
+}
+
+/// Request the anchor year (and the next one in December), as the
+/// C++ does on start / when the "Feriados" calendar is turned on.
+fn maybe_request_holidays() {
+    let (year, dec) = {
+        let st = state();
+        let (y, m, _) = civil_from_days(st.anchor);
+        (y as i32, m == 12)
+    };
+    request_holidays(year);
+    if dec {
+        request_holidays(year + 1);
     }
 }
 
@@ -1090,6 +1395,8 @@ fn on_click(x: f32, y: f32) {
                 }
             }
         }
+        drop(st);
+        maybe_request_holidays();
         invalidate();
         return;
     }
@@ -1097,12 +1404,23 @@ fn on_click(x: f32, y: f32) {
         st.search_focus = in_rect(&rect(12.0, 12.0, SIDE - 12.0, 40.0), x, y);
         st.new_focus = in_rect(&rect(12.0, ch - 44.0, SIDE - 12.0, ch - 12.0), x, y);
         let mut cy = 80.0;
+        let mut hol_turned_on = false;
         for i in 0..st.cals.len() {
             if in_rect(&rect(8.0, cy, SIDE - 8.0, cy + 30.0), x, y) {
                 st.cals[i].on = !st.cals[i].on;
+                if st.cals[i].id == HOL_CAL {
+                    st.hol_on = st.cals[i].on;
+                    hol_turned_on = st.hol_on;
+                }
                 st.save();
             }
             cy += 32.0;
+        }
+        if hol_turned_on {
+            drop(st);
+            maybe_request_holidays();
+            invalidate();
+            return;
         }
         let day_start = st.sel_day * 1440;
         let day_end = day_start + 1440;
@@ -1303,9 +1621,24 @@ fn main() -> windows::core::Result<()> {
             new_focus: false,
             search: String::new(),
             search_focus: false,
+            hol_cc: String::new(),
+            hol_on: true,
+            hol_years: HashSet::new(),
+            hol_next_id: -1000,
         };
         st.load();
+        // Holiday country, as in the C++ (`GetUserDefaultGeoName`).
+        let mut cc_buf = [0u16; 8];
+        let n = unsafe { GetUserDefaultGeoName(&mut cc_buf) };
+        if n == 2 {
+            st.hol_cc = String::from_utf16_lossy(&cc_buf[..2]);
+        }
+        if !st.hol_cc.is_empty() {
+            st.cals.push(Cal { id: HOL_CAL, name: "Feriados".into(), color: 1, on: st.hol_on });
+        }
+        load_holiday_cache(&mut st);
         *g_cell().get() = Some(st);
+        maybe_request_holidays();
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);
@@ -1324,6 +1657,17 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                     let _ = BeginPaint(hwnd, &mut ps);
                     render(hwnd);
                     let _ = EndPaint(hwnd, &ps);
+                }
+                LRESULT(0)
+            }
+            WM_HOLIDAYS => {
+                if has_state() {
+                    let year = wparam.0 as isize as i32;
+                    let raw = lparam.0 as *mut Vec<HolDay>;
+                    if !raw.is_null() {
+                        let list = *unsafe { Box::from_raw(raw) };
+                        holidays_arrived(year, list);
+                    }
                 }
                 LRESULT(0)
             }

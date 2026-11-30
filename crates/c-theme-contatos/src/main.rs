@@ -10,9 +10,11 @@
 //! tab format (`P\tid\tname\tphone\temail\tcompany\taddress\tbirthday\tnotes`).
 //!
 //! Gaps vs the original (kept honest, not faked):
-//! - No vCard import/export (the `BEGIN:VCARD` parser/writer and the
-//!   file dialogs are not ported); the on-disk format above is the
-//!   app's own format, as in the original's `Save`/`Load`.
+//! - vCard import/export is real (`import_vcf` / `export_vcf`,
+//!   `BEGIN:VCARD` 3.0 parser/writer ported from
+//!   `src/contatos/main.cpp`, with the `IFileDialog` `.vcf` picker);
+//!   the on-disk format above is the app's own format, as in the
+//!   original's `Save`/`Load`.
 //! - No photo avatars (the original loads contact photos via WIC);
 //!   avatars are coloured initials.
 //! - No "Compartilhar Contato" sheet; fields are edited inline with
@@ -29,7 +31,13 @@ use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
+use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL};
+use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+use windows::Win32::UI::Shell::{
+    FileOpenDialog, FileSaveDialog, IFileOpenDialog, IFileSaveDialog, SIGDN_FILESYSPATH,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const CLASS_NAME: PCWSTR = w!("CThemeContatos");
@@ -136,6 +144,224 @@ fn field_ref(c: &Contact, f: usize) -> &str {
         5 => &c.birthday,
         _ => &c.notes,
     }
+}
+
+// --- vCard import/export (port of `PickFile` / `ImportVcf` /
+// `ExportVcf` in `src/contatos/main.cpp`, vCard 3.0) -----------------
+
+fn wide_z(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// `.vcf` file picker (`IFileDialog`, as in the C++).
+fn pick_vcf_file(save: bool) -> Option<String> {
+    unsafe {
+        let spec = [COMDLG_FILTERSPEC { pszName: w!("vCard (.vcf)"), pszSpec: w!("*.vcf") }];
+        let path = if save {
+            let dlg: IFileSaveDialog =
+                CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+            let _ = dlg.SetFileTypes(&spec);
+            let _ = dlg.SetDefaultExtension(w!("vcf"));
+            let name = wide_z("Contatos");
+            let _ = dlg.SetFileName(PCWSTR(name.as_ptr()));
+            if dlg.Show(hwnd()).is_err() {
+                return None;
+            }
+            let it = dlg.GetResult().ok()?;
+            it.GetDisplayName(SIGDN_FILESYSPATH).ok()?
+        } else {
+            let dlg: IFileOpenDialog =
+                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+            let _ = dlg.SetFileTypes(&spec);
+            if dlg.Show(hwnd()).is_err() {
+                return None;
+            }
+            let it = dlg.GetResult().ok()?;
+            it.GetDisplayName(SIGDN_FILESYSPATH).ok()?
+        };
+        let mut len = 0;
+        while *path.0.add(len) != 0 {
+            len += 1;
+        }
+        let s = String::from_utf16_lossy(std::slice::from_raw_parts(path.0, len));
+        CoTaskMemFree(Some(path.0 as *const core::ffi::c_void));
+        Some(s)
+    }
+}
+
+/// vCard value unescaping (C++ `VUnesc`): `\n` becomes a space,
+/// any other `\x` becomes `x`.
+fn vunesc(s: &str) -> String {
+    let mut out = String::new();
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        if c == '\\' {
+            match it.next() {
+                Some('n') | Some('N') => out.push(' '),
+                Some(o) => out.push(o),
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// vCard value escaping (C++ `ExportVcf`'s `e()`): escape `,`, `;`,
+/// `\` and encode newlines as `\n`.
+fn vesc(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        match c {
+            ',' | ';' | '\\' => {
+                out.push('\\');
+                out.push(c);
+            }
+            '\n' => out.push_str("\\n"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn read_vcf_text(path: &str) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        let u16s: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        Some(String::from_utf16_lossy(&u16s))
+    } else if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        Some(String::from_utf8_lossy(&bytes[3..]).into_owned())
+    } else {
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    }
+}
+
+/// Import contacts from a `.vcf` file chosen by the user; returns
+/// the number of contacts imported.
+fn import_vcf() -> Option<usize> {
+    let path = pick_vcf_file(false)?;
+    let text = read_vcf_text(&path)?;
+    // Unfold continuation lines (a line starting with a space or
+    // tab continues the previous one, minus its first character).
+    let mut lines: Vec<String> = Vec::new();
+    for l in text.lines() {
+        let l = l.strip_suffix('\r').unwrap_or(l);
+        if !l.is_empty() && (l.starts_with(' ') || l.starts_with('\t')) && !lines.is_empty() {
+            let last = lines.last_mut().unwrap();
+            last.push_str(&l[1..]);
+        } else {
+            lines.push(l.to_string());
+        }
+    }
+    let st = state();
+    let mut n = 0usize;
+    let mut cur = Contact {
+        id: 0,
+        name: String::new(),
+        phone: String::new(),
+        email: String::new(),
+        company: String::new(),
+        address: String::new(),
+        birthday: String::new(),
+        notes: String::new(),
+    };
+    let mut in_card = false;
+    for l in &lines {
+        let Some(c) = l.find(':') else { continue };
+        let (key_full, val) = (&l[..c], vunesc(&l[c + 1..]));
+        let key = key_full.split(';').next().unwrap_or("").to_uppercase();
+        match key.as_str() {
+            "BEGIN" => {
+                cur = Contact {
+                    id: 0,
+                    name: String::new(),
+                    phone: String::new(),
+                    email: String::new(),
+                    company: String::new(),
+                    address: String::new(),
+                    birthday: String::new(),
+                    notes: String::new(),
+                };
+                in_card = true;
+            }
+            "END" if in_card => {
+                in_card = false;
+                if !cur.name.is_empty() || !cur.phone.is_empty() || !cur.email.is_empty() {
+                    cur.id = st.next_id;
+                    st.next_id += 1;
+                    st.contacts.push(cur.clone());
+                    n += 1;
+                }
+            }
+            _ if !in_card => {}
+            "FN" => cur.name = val,
+            "N" if cur.name.is_empty() => {
+                // `N:Family;Given;...` → "Given Family".
+                let parts: Vec<&str> = val.split(';').collect();
+                let fam = parts.first().copied().unwrap_or("");
+                let giv = parts.get(1).copied().unwrap_or("");
+                cur.name = format!("{} {}", giv, fam).trim().to_string();
+            }
+            "ORG" => cur.company = val.split(';').next().unwrap_or("").to_string(),
+            "TEL" if cur.phone.is_empty() => cur.phone = val,
+            "EMAIL" if cur.email.is_empty() => cur.email = val,
+            "ADR" if cur.address.is_empty() => {
+                let a: String = val.chars().map(|ch| if ch == ';' { ' ' } else { ch }).collect();
+                cur.address = a.split_whitespace().collect::<Vec<_>>().join(" ");
+            }
+            "BDAY" => cur.birthday = val,
+            "NOTE" => cur.notes = val,
+            _ => {}
+        }
+    }
+    st.save();
+    Some(n)
+}
+
+/// Export contacts to a `.vcf` file chosen by the user: the
+/// selected contact only when `only` is `Some(id)`, all contacts
+/// otherwise. Returns the number of contacts written.
+fn export_vcf(only: Option<i32>) -> Option<usize> {
+    let path = pick_vcf_file(true)?;
+    let st = state();
+    let mut out: Vec<String> = Vec::new();
+    let mut n = 0usize;
+    for c in &st.contacts {
+        if let Some(id) = only {
+            if c.id != id {
+                continue;
+            }
+        }
+        out.push("BEGIN:VCARD".to_string());
+        out.push("VERSION:3.0".to_string());
+        out.push(format!("FN:{}", vesc(&c.name)));
+        if !c.company.is_empty() {
+            out.push(format!("ORG:{}", vesc(&c.company)));
+        }
+        if !c.phone.is_empty() {
+            out.push(format!("TEL;TYPE=CELL:{}", vesc(&c.phone)));
+        }
+        if !c.email.is_empty() {
+            out.push(format!("EMAIL:{}", vesc(&c.email)));
+        }
+        if !c.address.is_empty() {
+            out.push(format!("ADR:;;{};;;;", vesc(&c.address)));
+        }
+        if !c.birthday.is_empty() {
+            out.push(format!("BDAY:{}", vesc(&c.birthday)));
+        }
+        if !c.notes.is_empty() {
+            out.push(format!("NOTE:{}", vesc(&c.notes)));
+        }
+        out.push("END:VCARD".to_string());
+        n += 1;
+    }
+    std::fs::write(&path, out.join("\n")).ok()?;
+    Some(n)
 }
 
 struct UiState {
@@ -470,11 +696,17 @@ fn draw_detail(rt: &ID2D1HwndRenderTarget, st: &mut UiState, cw: f32, ch: f32, p
         let shown = if v.is_empty() && !editing { label.to_string() } else { v.to_string() };
         draw_text(rt, st, &shown, &rect(r.left + 12.0, r.top, r.right - 12.0, r.bottom), 13.0, false, if v.is_empty() && !editing { &p.sub } else { &p.text }, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     }
-    // delete button
+    // footer buttons: delete / export selected as vCard / import vCard
+    draw_text(rt, st, "Clique num campo para editar. Enter avança, Esc termina. Ctrl+I importa, Ctrl+E exporta todos.", &rect(x0, ch - 84.0, cw - 40.0, ch - 60.0), 12.0, false, &p.sub, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     let dr = rect(x0, ch - 52.0, x0 + 180.0, ch - 16.0);
     fill_rounded(rt, &dr, 7.0, &rgba(255, 69, 58, 0.12));
     draw_text(rt, st, "Apagar Contato", &dr, 13.0, true, &p.red, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    draw_text(rt, st, "Clique num campo para editar. Enter avança, Esc termina.", &rect(x0 + 196.0, ch - 52.0, cw - 40.0, ch - 16.0), 12.0, false, &p.sub, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    let er = rect(x0 + 196.0, ch - 52.0, x0 + 376.0, ch - 16.0);
+    fill_rounded(rt, &er, 7.0, &p.chip_bg);
+    draw_text(rt, st, "Exportar vCard", &er, 13.0, true, &p.accent, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    let ir = rect(x0 + 392.0, ch - 52.0, x0 + 572.0, ch - 16.0);
+    fill_rounded(rt, &ir, 7.0, &p.chip_bg);
+    draw_text(rt, st, "Importar vCard", &ir, 13.0, true, &p.accent, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 }
 
 fn mouse_xy(lparam: LPARAM) -> (f32, f32) {
@@ -518,7 +750,7 @@ fn on_click(x: f32, y: f32) {
         invalidate();
         return;
     }
-    // delete button
+    // delete / export / import buttons
     let x0 = SIDE + 40.0;
     if in_rect(&rect(x0, ch - 52.0, x0 + 180.0, ch - 16.0), x, y) {
         let id = st.sel;
@@ -527,6 +759,27 @@ fn on_click(x: f32, y: f32) {
         st.edit_field = -1;
         st.save();
         invalidate();
+        return;
+    }
+    if in_rect(&rect(x0 + 196.0, ch - 52.0, x0 + 376.0, ch - 16.0), x, y) {
+        let sel = st.sel;
+        drop(st);
+        if export_vcf(Some(sel)).is_some() {
+            invalidate();
+        }
+        return;
+    }
+    if in_rect(&rect(x0 + 392.0, ch - 52.0, x0 + 572.0, ch - 16.0), x, y) {
+        drop(st);
+        if let Some(n) = import_vcf() {
+            let msg = format!("{} contatos importados.", n);
+            let wmsg = wide_z(&msg);
+            let wtitle = wide_z("Contatos");
+            unsafe {
+                let _ = MessageBoxW(hwnd(), PCWSTR(wmsg.as_ptr()), PCWSTR(wtitle.as_ptr()), MB_OK | MB_ICONINFORMATION);
+            }
+            invalidate();
+        }
         return;
     }
     let mut hit = -1;
@@ -578,6 +831,19 @@ fn on_char(c: char) {
 
 fn on_keydown(vk: u32) {
     let st = state();
+    let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+    if ctrl && vk == b'I' as u32 {
+        drop(st);
+        if import_vcf().is_some() {
+            invalidate();
+        }
+        return;
+    }
+    if ctrl && vk == b'E' as u32 {
+        drop(st);
+        let _ = export_vcf(None);
+        return;
+    }
     match vk {
         0x1B => {
             st.edit_field = -1;

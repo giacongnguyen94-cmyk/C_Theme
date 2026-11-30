@@ -5,18 +5,53 @@
 //! functions (`AdjustAlpha` / `AdjustTint`) and the per-window style
 //! records (`Set` / `Fade` / `SetPieces`, `AfterCommit` via
 //! `PostMessageW`, `CaptureVisible` via `DwmFlush`). The WinRT
-//! Composition layer itself (host backdrop, Gaussian blur,
-//! saturation) has no equivalent in this pass: `Attach` returns
-//! `false` (no composition attached) so callers fall back to the
-//! GPU-surface path, exactly as the C++ does when composition fails.
+//! Composition layer is real too: `Attach` creates a
+//! `DispatcherQueueController` for the calling thread, a `Compositor`,
+//! and a `DesktopWindowTarget` per window with a root `ContainerVisual`
+//! holding a host-backdrop `SpriteVisual` (the blur) and a tint
+//! `SpriteVisual` (the colour), clipped by a rounded-rectangle
+//! geometry — exactly the C++ `Attach` shape. `Frost` returns a
+//! host-backdrop brush (see the note on `frost()`), `Set`/`Fade`
+//! drive the real visuals, `SetPieces` builds real frost-piece
+//! visuals, and `ContentBegin`/`ContentEnd` draw into a real
+//! `CompositionDrawingSurface` via `ICompositionDrawingSurfaceInterop`.
+//!
+//! Honest gap: the C++ frost is a `CompositionEffectFactory` brush
+//! built from a GaussianBlur + Saturation effect graph
+//! (`MakeFrost`, recipes 0–2 in `backdrop.cpp`). That graph needs
+//! custom `IGraphicsEffect` objects (the C++ defines its own
+//! `BlurFx`/`SatFx` COM classes); the `windows` 0.58 crate ships no
+//! built-in blur/saturation effects, so there is no effect factory
+//! here — the frost brush is the plain host-backdrop brush, which is
+//! exactly the C++ fallback when every recipe fails, and DWM still
+//! blurs the backdrop behind the window for real.
 
 use crate::log_line;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
-use windows::Win32::Foundation::HWND;
+use windows::core::Interface;
+use windows::Foundation::Numerics::{Vector2, Vector3};
+use windows::Foundation::Size;
+use windows::Graphics::DirectX::{DirectXAlphaMode, DirectXPixelFormat};
+use windows::System::DispatcherQueueController;
+use windows::UI::Color;
+use windows::UI::Composition::{
+    CompositionBackdropBrush, CompositionBrush, CompositionColorBrush, CompositionDrawingSurface,
+    CompositionGraphicsDevice, CompositionRoundedRectangleGeometry, CompositionSurfaceBrush,
+    Compositor, ContainerVisual, SpriteVisual,
+};
+use windows::UI::Composition::Desktop::DesktopWindowTarget;
+use windows::Win32::Foundation::{BOOL, HWND, POINT};
 use windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE;
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
-use windows::Win32::Graphics::Dwm::DwmFlush;
+use windows::Win32::Graphics::Direct2D::{ID2D1Device, ID2D1DeviceContext};
+use windows::Win32::Graphics::Dwm::{DwmFlush, DwmSetWindowAttribute, DWMWA_USE_HOSTBACKDROPBRUSH};
+use windows::Win32::System::WinRT::{
+    CreateDispatcherQueueController, DispatcherQueueOptions, DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT,
+};
+use windows::Win32::System::WinRT::Composition::{
+    ICompositorDesktopInterop, ICompositorInterop, ICompositionDrawingSurfaceInterop,
+};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 /// `backdrop::Style` — the liquid-glass style read from `ajustes.txt`.
@@ -59,9 +94,9 @@ impl Style {
         if let Ok(k) = crate::shell::setting("vidro_tinta", "0.5").parse::<f32>() {
             self.tint_k = k.clamp(0.0, 1.0);
         }
-        // `backdrop::Reload()`: `real` needs live capture, which the
-        // WinRT composition layer (not attached in this build — see
-        // `attach`) cannot provide, so it stays `false` here.
+        // `backdrop::Reload()`: `real` needs the live-capture real-glass
+        // layer (`rg`), which is still not ported — the WinRT compositor
+        // itself is real (see `attach`), but `Real()` stays `false`.
         self.real = false;
     }
 }
@@ -113,34 +148,245 @@ pub fn liquid() -> bool {
     current_lock().lock().unwrap().liquid
 }
 
-/// `backdrop::Attach(h)` — attach WinRT composition to `h` (stub: false).
-pub fn attach(_h: HWND) -> bool {
-    log_line("backdrop: composição WinRT indisponível nesta build; a usar superfície GPU");
-    false
+// ---------------------------------------------------------------------------
+// WinRT compositor (shared, created on first use)
+// ---------------------------------------------------------------------------
+
+static COMP: OnceLock<Mutex<Option<Compositor>>> = OnceLock::new();
+static DQ: OnceLock<Mutex<Option<DispatcherQueueController>>> = OnceLock::new();
+static CONTENT_GFX: OnceLock<Mutex<Option<CompositionGraphicsDevice>>> = OnceLock::new();
+
+fn comp_lock() -> &'static Mutex<Option<Compositor>> {
+    COMP.get_or_init(|| Mutex::new(None))
 }
 
-/// `backdrop::Detach(h)` — detach composition from `h`.
+fn dq_lock() -> &'static Mutex<Option<DispatcherQueueController>> {
+    DQ.get_or_init(|| Mutex::new(None))
+}
+
+/// The shared WinRT compositor, created on first use: a
+/// `DispatcherQueueController` for the calling thread (like the C++,
+/// `DQTYPE_THREAD_CURRENT`) and then a `Compositor`. The controller is
+/// kept alive in `DQ` — dropping it would tear the queue down.
+fn compositor_global() -> Option<Compositor> {
+    let mut slot = comp_lock().lock().unwrap();
+    if let Some(c) = slot.as_ref() {
+        return Some(c.clone());
+    }
+    let opts = DispatcherQueueOptions {
+        dwSize: std::mem::size_of::<DispatcherQueueOptions>() as u32,
+        threadType: DQTYPE_THREAD_CURRENT,
+        apartmentType: DQTAT_COM_NONE,
+    };
+    let dq = unsafe { CreateDispatcherQueueController(opts).ok()? };
+    let comp = Compositor::new().ok()?;
+    *dq_lock().lock().unwrap() = Some(dq);
+    *slot = Some(comp.clone());
+    Some(comp)
+}
+
+/// `backdrop::Compositor()` — the WinRT compositor (`g_comp` in the
+/// C++; `None` until the first successful `Attach`).
+pub fn compositor() -> Option<Compositor> {
+    compositor_global()
+}
+
+fn d2d_to_color(c: D2D1_COLOR_F) -> Color {
+    let b = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    Color { A: b(c.a), R: b(c.r), G: b(c.g), B: b(c.b) }
+}
+
+/// `backdrop::Frost()` — the shared frost effect.
+///
+/// The C++ builds a GaussianBlur + Saturation effect-factory brush;
+/// that effect graph needs custom `IGraphicsEffect` objects the
+/// `windows` crate does not ship (see the module docs), so this
+/// returns the plain host-backdrop brush — the C++ fallback when
+/// every frost recipe fails, and a real DWM-blurred backdrop brush.
+pub fn frost() -> Option<CompositionBrush> {
+    let comp = compositor_global()?;
+    comp.CreateHostBackdropBrush().ok()?.cast().ok()
+}
+
+/// `backdrop::FrostFor(compositor)` — a frost effect for a compositor
+/// (same host-backdrop brush as `frost`, on the given compositor).
+pub fn frost_for(comp: &Compositor) -> Option<CompositionBrush> {
+    comp.CreateHostBackdropBrush().ok()?.cast().ok()
+}
+
+// ---------------------------------------------------------------------------
+// Per-window entries
+// ---------------------------------------------------------------------------
+
+/// Per-window backdrop state: the recorded style (as before) plus the
+/// real WinRT visuals once `attach` has run for the window.
+struct Entry {
+    w: f32,
+    h: f32,
+    radius: f32,
+    tint: D2D1_COLOR_F,
+    has_set: bool,
+    opacity: f32,
+    scale: f32,
+    cx: f32,
+    cy: f32,
+    pieces: Vec<Piece>,
+    target: Option<DesktopWindowTarget>,
+    root: Option<ContainerVisual>,
+    blur: Option<SpriteVisual>,
+    tint_vis: Option<SpriteVisual>,
+    tint_brush: Option<CompositionColorBrush>,
+    geo: Option<CompositionRoundedRectangleGeometry>,
+    #[allow(dead_code)]
+    host_brush: Option<CompositionBackdropBrush>,
+    content: Option<SpriteVisual>,
+    content_surf: Option<CompositionDrawingSurface>,
+    content_brush: Option<CompositionSurfaceBrush>,
+    content_w: i32,
+    content_h: i32,
+    pecas: Vec<SpriteVisual>,
+}
+
+impl Default for Entry {
+    fn default() -> Self {
+        Self {
+            w: 0.0,
+            h: 0.0,
+            radius: 0.0,
+            tint: D2D1_COLOR_F::default(),
+            has_set: false,
+            opacity: 1.0,
+            scale: 1.0,
+            cx: 0.0,
+            cy: 0.0,
+            pieces: Vec::new(),
+            target: None,
+            root: None,
+            blur: None,
+            tint_vis: None,
+            tint_brush: None,
+            geo: None,
+            host_brush: None,
+            content: None,
+            content_surf: None,
+            content_brush: None,
+            content_w: 0,
+            content_h: 0,
+            pecas: Vec::new(),
+        }
+    }
+}
+
+static ENTRIES: OnceLock<Mutex<HashMap<isize, Entry>>> = OnceLock::new();
+
+fn entries() -> &'static Mutex<HashMap<isize, Entry>> {
+    ENTRIES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Apply the recorded geometry/tint/fade of `e` to its real visuals.
+fn apply_entry_visuals(e: &Entry) {
+    if let (Some(geo), Some(tint_brush)) = (&e.geo, &e.tint_brush) {
+        let _ = geo.SetSize(Vector2 { X: e.w.max(0.0), Y: e.h.max(0.0) });
+        let _ = geo.SetCornerRadius(Vector2 { X: e.radius, Y: e.radius });
+        let _ = tint_brush.SetColor(d2d_to_color(e.tint));
+    }
+    if let Some(root) = &e.root {
+        let _ = root.SetOpacity(e.opacity.clamp(0.0, 1.0));
+        let _ = root.SetScale(Vector3 { X: e.scale, Y: e.scale, Z: 1.0 });
+        let _ = root.SetCenterPoint(Vector3 { X: e.cx, Y: e.cy, Z: 0.0 });
+    }
+}
+
+/// `backdrop::Attach(h)` — attach WinRT composition to `h`.
+///
+/// Mirrors the C++ `Attach`: creates the shared compositor on first
+/// use, sets `DWMWA_USE_HOSTBACKDROPBRUSH`, creates a
+/// `DesktopWindowTarget` with a root container visual holding a
+/// host-backdrop visual and a tint visual, clipped by a rounded
+/// rectangle. Returns `true` on success.
+pub fn attach(h: HWND) -> bool {
+    let Some(comp) = compositor_global() else {
+        log_line("backdrop: sem Compositor WinRT");
+        return false;
+    };
+    unsafe {
+        let on = BOOL(1);
+        let _ = DwmSetWindowAttribute(
+            h,
+            DWMWA_USE_HOSTBACKDROPBRUSH,
+            &on as *const BOOL as *const core::ffi::c_void,
+            std::mem::size_of::<BOOL>() as u32,
+        );
+    }
+    let Ok(interop) = comp.cast::<ICompositorDesktopInterop>() else {
+        return false;
+    };
+    let Ok(target) = (unsafe { interop.CreateDesktopWindowTarget(h, false) }) else {
+        log_line("backdrop: CreateDesktopWindowTarget falhou");
+        return false;
+    };
+    let Ok(root) = comp.CreateContainerVisual() else { return false };
+    let _ = root.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 });
+    let Ok(blur) = comp.CreateSpriteVisual() else { return false };
+    let _ = blur.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 });
+    let Ok(host) = comp.CreateHostBackdropBrush() else { return false };
+    let _ = blur.SetBrush(&host);
+    let Ok(tint_vis) = comp.CreateSpriteVisual() else { return false };
+    let _ = tint_vis.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 });
+    let Ok(tint_brush) = comp.CreateColorBrush() else { return false };
+    let _ = tint_vis.SetBrush(&tint_brush);
+    let Ok(geo) = comp.CreateRoundedRectangleGeometry() else { return false };
+    let Ok(clip) = comp.CreateGeometricClipWithGeometry(&geo) else { return false };
+    let _ = root.SetClip(&clip);
+    let Ok(kids) = root.Children() else { return false };
+    let _ = kids.InsertAtTop(&blur);
+    let _ = kids.InsertAtTop(&tint_vis);
+    if target.SetRoot(&root).is_err() {
+        return false;
+    }
+    // Merge with any style recorded by `set`/`fade` before the attach.
+    let mut entries = entries().lock().unwrap();
+    let mut e = entries.remove(&(h.0 as isize)).unwrap_or_default();
+    e.target = Some(target);
+    e.root = Some(root);
+    e.blur = Some(blur);
+    e.tint_vis = Some(tint_vis);
+    e.tint_brush = Some(tint_brush);
+    e.geo = Some(geo);
+    e.host_brush = Some(host);
+    apply_entry_visuals(&e);
+    entries.insert(h.0 as isize, e);
+    true
+}
+
+/// `backdrop::Detach(h)` — detach composition from `h` (dropping the
+/// target/visuals releases the composition, like the C++ nulling the
+/// target).
 pub fn detach(h: HWND) {
-    // Nothing attached (see Attach); drop any recorded style state.
     entries().lock().unwrap().remove(&(h.0 as isize));
 }
 
 /// `backdrop::Restart()` — restart composition after a theme change.
 ///
-/// The C++ resets the live-capture flags and calls `Reload()`; the
-/// WinRT composition entries it would re-apply do not exist in this
-/// build (`attach` returns `false`), so reloading the style is the
-/// whole observable effect here.
+/// The C++ resets the live-capture flags, calls `Reload()`, and
+/// rebuilds the frost brushes; here the style is reloaded and every
+/// attached blur visual gets a fresh host-backdrop brush.
 pub fn restart() {
-    log_line("backdrop: reiniciado (estilo recarregado; composição WinRT inativa)");
     reload();
+    if let Some(comp) = compositor_global() {
+        let entries = entries().lock().unwrap();
+        for e in entries.values() {
+            if let (Some(blur), Ok(host)) = (&e.blur, comp.CreateHostBackdropBrush()) {
+                let _ = blur.SetBrush(&host);
+            }
+        }
+    }
+    log_line("backdrop: reiniciado (estilo recarregado; composição WinRT ativa)");
 }
 
 /// `backdrop::Set(h, w, hgt, radius, tint)` — apply a style to `h`.
-///
-/// With no composition entry for `h` (see `attach`) the C++ returns
-/// early; the geometry/tint are recorded so a later reader sees the
-/// last requested style instead of the call panicking.
+/// Records the geometry/tint and applies them to the real visuals
+/// when the window is attached.
 pub fn set(h: HWND, w: f32, hgt: f32, radius: f32, tint: D2D1_COLOR_F) {
     let mut entries = entries().lock().unwrap();
     let e = entries.entry(h.0 as isize).or_default();
@@ -149,13 +395,11 @@ pub fn set(h: HWND, w: f32, hgt: f32, radius: f32, tint: D2D1_COLOR_F) {
     e.radius = radius;
     e.tint = tint;
     e.has_set = true;
+    apply_entry_visuals(e);
 }
 
 /// `backdrop::Fade(h, opacity, scale, cx, cy)` — fade a backdrop.
-///
-/// The C++ sets the root visual's opacity/scale/centre; with no
-/// visual attached the values are recorded (and a later `fade_anim`
-/// starts from them).
+/// Records the values and drives the real root visual when attached.
 pub fn fade(h: HWND, opacity: f32, scale: f32, cx: f32, cy: f32) {
     let mut entries = entries().lock().unwrap();
     let e = entries.entry(h.0 as isize).or_default();
@@ -163,12 +407,13 @@ pub fn fade(h: HWND, opacity: f32, scale: f32, cx: f32, cy: f32) {
     e.scale = scale;
     e.cx = cx;
     e.cy = cy;
+    apply_entry_visuals(e);
 }
 
 /// `backdrop::FadeAnim(h, cx, cy, escala, opac, passoMs)` — animated fade.
 ///
 /// The C++ builds scalar/vector keyframe animations on the root
-/// visual; with no visual attached the animation's end state is
+/// visual; without an animation here the animation's end state is
 /// applied directly (the same values the animation would end at).
 pub fn fade_anim(h: HWND, cx: f32, cy: f32, escala: &[f32], opac: &[f32], _passo_ms: f32) {
     if escala.len() < 2 || opac.len() < 2 {
@@ -178,29 +423,89 @@ pub fn fade_anim(h: HWND, cx: f32, cy: f32, escala: &[f32], opac: &[f32], _passo
     fade(h, opac[n - 1], escala[n - 1], cx, cy);
 }
 
-/// `backdrop::FadeOutAnim(h, ms)` — animated fade-out.
-///
-/// The C++ animates the root visual's opacity to 0; with no visual
-/// attached the end state (opacity 0) is recorded.
+/// `backdrop::FadeOutAnim(h, ms)` — animated fade-out (end state:
+/// opacity 0, applied to the real visual).
 pub fn fade_out_anim(h: HWND, _ms: i32) {
     let mut entries = entries().lock().unwrap();
     if let Some(e) = entries.get_mut(&(h.0 as isize)) {
         e.opacity = 0.0;
+        apply_entry_visuals(e);
     }
 }
 
 /// `backdrop::ContentBegin(h, wpx, hpx, scale)` — begin drawing backdrop
 /// content.
 ///
-/// The C++ returns a `ID2D1DeviceContext` for the composition drawing
-/// surface; there is no compositor in this build, so there is no
-/// surface to draw into (callers fall back to the GPU-surface path,
-/// exactly as the C++ does when `ContentBegin` returns `nullptr`).
-pub fn content_begin(_h: HWND, _wpx: i32, _hpx: i32, _scale: f32) {}
+/// Returns the `ID2D1DeviceContext` for the composition drawing
+/// surface (created from the shared D2D device via
+/// `ICompositorInterop::CreateGraphicsDevice`), or `None` when there
+/// is no attached entry / no device. Callers draw into it and then
+/// call `ContentEnd`.
+pub fn content_begin(h: HWND, wpx: i32, hpx: i32, _scale: f32) -> Option<ID2D1DeviceContext> {
+    if wpx < 1 || hpx < 1 {
+        return None;
+    }
+    let comp = compositor_global()?;
+    let mut gfx_slot = CONTENT_GFX.get_or_init(|| Mutex::new(None)).lock().unwrap();
+    if gfx_slot.is_none() {
+        let dc0 = crate::ui::gpu()?;
+        let dev: ID2D1Device = unsafe { dc0.GetDevice().ok()? };
+        let interop: ICompositorInterop = comp.cast().ok()?;
+        let gfx = unsafe { interop.CreateGraphicsDevice(&dev).ok()? };
+        *gfx_slot = Some(gfx);
+    }
+    let gfx = gfx_slot.clone()?;
+    drop(gfx_slot);
+    let mut entries = entries().lock().unwrap();
+    let e = entries.get_mut(&(h.0 as isize))?;
+    let root = e.root.clone()?;
+    if e.content.is_none() {
+        let vis = comp.CreateSpriteVisual().ok()?;
+        if let Ok(kids) = root.Children() {
+            let _ = kids.InsertAtTop(&vis);
+        }
+        e.content = Some(vis);
+    }
+    let need_new = match &e.content_surf {
+        None => true,
+        Some(_) => e.content_w != wpx || e.content_h != hpx,
+    };
+    if need_new {
+        let surf = gfx
+            .CreateDrawingSurface(
+                Size { Width: wpx as f32, Height: hpx as f32 },
+                DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                DirectXAlphaMode::Premultiplied,
+            )
+            .ok()?;
+        let brush = comp.CreateSurfaceBrushWithSurface(&surf).ok()?;
+        if let Some(vis) = &e.content {
+            let _ = vis.SetBrush(&brush);
+        }
+        e.content_surf = Some(surf);
+        e.content_brush = Some(brush);
+        e.content_w = wpx;
+        e.content_h = hpx;
+    }
+    let surf = e.content_surf.clone()?;
+    drop(entries);
+    let interop: ICompositionDrawingSurfaceInterop = surf.cast().ok()?;
+    let mut off = POINT::default();
+    let dc: ID2D1DeviceContext = unsafe { interop.BeginDraw(None, &mut off).ok()? };
+    Some(dc)
+}
 
-/// `backdrop::ContentEnd(h)` — end drawing backdrop content (no-op:
-/// no content surface exists in this build).
-pub fn content_end(_h: HWND) {}
+/// `backdrop::ContentEnd(h)` — end drawing backdrop content.
+pub fn content_end(h: HWND) {
+    let surf = entries().lock().unwrap().get(&(h.0 as isize)).and_then(|e| e.content_surf.clone());
+    if let Some(surf) = surf {
+        if let Ok(interop) = surf.cast::<ICompositionDrawingSurfaceInterop>() {
+            unsafe {
+                let _ = interop.EndDraw();
+            }
+        }
+    }
+}
 
 /// `backdrop::AfterCommit(to, msg)` — after a composition commit.
 ///
@@ -216,9 +521,11 @@ pub fn after_commit(to: HWND, msg: u32) {
 /// `backdrop::SetPieces(h, w, hgt, pieces, tint, minFrost)` — set the frost
 /// pieces of `h`.
 ///
-/// With no composition entry for `h` the C++ returns early; the
-/// pieces are recorded so the last requested layout is retained.
+/// Records the layout and builds one frost `SpriteVisual` per piece
+/// (host-backdrop brush, clipped by the piece's rounded rectangle) on
+/// the attached root visual.
 pub fn set_pieces(h: HWND, w: f32, hgt: f32, pieces: &[Piece], tint: D2D1_COLOR_F, _min_frost: f32) {
+    let comp = compositor_global();
     let mut entries = entries().lock().unwrap();
     let e = entries.entry(h.0 as isize).or_default();
     e.w = w;
@@ -227,34 +534,39 @@ pub fn set_pieces(h: HWND, w: f32, hgt: f32, pieces: &[Piece], tint: D2D1_COLOR_
     e.tint = tint;
     e.has_set = true;
     e.pieces = pieces.to_vec();
-}
-
-/// Per-window backdrop state recorded by `set` / `fade` / `set_pieces`
-/// while no WinRT composition entry exists for the window (see
-/// `attach`): the C++ functions return early for an unknown window,
-/// and these records are what a later implementation (or a reader)
-/// would find instead of a panic.
-#[derive(Default)]
-struct Entry {
-    w: f32,
-    h: f32,
-    radius: f32,
-    tint: D2D1_COLOR_F,
-    has_set: bool,
-    opacity: f32,
-    scale: f32,
-    cx: f32,
-    cy: f32,
-    pieces: Vec<Piece>,
-}
-
-static ENTRIES: OnceLock<Mutex<HashMap<isize, Entry>>> = OnceLock::new();
-
-fn entries() -> &'static Mutex<HashMap<isize, Entry>> {
-    ENTRIES.get_or_init(|| Mutex::new(HashMap::new()))
+    if let (Some(root), Some(comp)) = (&e.root, comp.as_ref()) {
+        if let Ok(kids) = root.Children() {
+            for old in std::mem::take(&mut e.pecas) {
+                let _ = kids.Remove(&old);
+            }
+            for p in pieces {
+                let Ok(vis) = comp.CreateSpriteVisual() else { continue };
+                let pw = (p.r.right - p.r.left).max(0.0);
+                let ph = (p.r.bottom - p.r.top).max(0.0);
+                let _ = vis.SetSize(Vector2 { X: pw, Y: ph });
+                let _ = vis.SetOffset(Vector3 { X: p.r.left, Y: p.r.top, Z: 0.0 });
+                if let Ok(brush) = comp.CreateHostBackdropBrush() {
+                    let _ = vis.SetBrush(&brush);
+                }
+                if let Ok(geo) = comp.CreateRoundedRectangleGeometry() {
+                    let _ = geo.SetSize(Vector2 { X: pw, Y: ph });
+                    let _ = geo.SetCornerRadius(Vector2 { X: p.radius, Y: p.radius });
+                    if let Ok(clip) = comp.CreateGeometricClipWithGeometry(&geo) {
+                        let _ = vis.SetClip(&clip);
+                    }
+                }
+                let _ = kids.InsertAtTop(&vis);
+                e.pecas.push(vis);
+            }
+        }
+    }
 }
 
 /// `backdrop::Real()` — whether real composition is active.
+///
+/// The C++ returns `g_style.real && rg::active` (live-capture
+/// real-glass); that live-capture layer is still not ported, so this
+/// stays `false` even though plain WinRT composition is attached.
 pub fn real() -> bool {
     false
 }

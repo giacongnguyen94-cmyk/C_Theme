@@ -1,23 +1,32 @@
 //! Port of `src/shell/vidro_wuc.h` (`backdrop` namespace additions).
 //!
-//! WinRT Composition helpers used by the glass panels. There is no
-//! WinRT compositor in this build (`backdrop::attach` returns
-//! `false`), so — exactly as the C++ behaves when `g_comp` is null —
-//! there is no compositor to return and no frost brush to build:
-//! these are no-ops, not panics.
+//! WinRT Composition helpers used by the glass panels. These are the
+//! real `backdrop::Compositor` / `Frost` / `FrostFor` from
+//! `backdrop.cpp` (see `crate::backdrop`): the compositor is created
+//! on first `Attach`, and the frost brush is a host-backdrop brush —
+//! the C++ returns `nullptr` when `g_comp` is null, so these return
+//! `None` until the compositor exists. The GaussianBlur + Saturation
+//! effect-graph frost of the C++ is not ported (see the note on
+//! `backdrop::frost`).
 
 // Re-export the backdrop style types so callers of `vidro_wuc` see them.
 pub use crate::backdrop::{Piece, Style};
+use windows::UI::Composition::{CompositionBrush, Compositor};
 
-/// `backdrop::Compositor()` — the WinRT compositor (none in this
-/// build; the C++ returns a null `Compositor` when not attached).
-pub fn compositor() {}
+/// `backdrop::Compositor()` — the WinRT compositor (`None` until the
+/// first successful `Attach`, like the C++ null `Compositor`).
+pub fn compositor() -> Option<Compositor> {
+    crate::backdrop::compositor()
+}
 
-/// `backdrop::Frost()` — the shared frost effect (none in this
-/// build; the C++ returns `nullptr` when `g_comp` is null).
-pub fn frost() {}
+/// `backdrop::Frost()` — the shared frost effect (`None` when there is
+/// no compositor yet, like the C++ `nullptr`).
+pub fn frost() -> Option<CompositionBrush> {
+    crate::backdrop::frost()
+}
 
 /// `backdrop::FrostFor(compositor)` — a frost effect for a compositor
-/// (none in this build; the C++ returns a plain host-backdrop brush
-/// only when a compositor exists).
-pub fn frost_for() {}
+/// (a plain host-backdrop brush, like the C++ when a compositor exists).
+pub fn frost_for(comp: &Compositor) -> Option<CompositionBrush> {
+    crate::backdrop::frost_for(comp)
+}

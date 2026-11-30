@@ -13,9 +13,13 @@
 // Honest gaps vs. the original: the context menus (`ctxmenu::ShowItems`,
 // the custom dark menu from `src/menu/context_menu.cpp`) are replaced by
 // plain Win32 popup menus with the same items; the screenshot mode
-// (`--foto`, `FotoTick`) is not ported; the traffic-light gloss and the
-// unified-bar helpers (`semaforo`, `app2d`) come from the C++ `src/shell`
-// tree and are drawn here as plain ellipses / a plain frameless title row.
+// (`--foto`) is real — 1.5 s after showing, the window is captured
+// with `PrintWindow` (which includes the RichEdit child, so the PNG
+// has better fidelity than the original's offscreen-D2D-only render)
+// and saved as PNG via WIC, then the window closes; the traffic-light
+// gloss and the unified-bar helpers (`semaforo`, `app2d`) come from
+// the C++ `src/shell` tree and are drawn here as plain ellipses / a
+// plain frameless title row.
 
 #![windows_subsystem = "windows"]
 #![allow(non_snake_case)]
@@ -24,7 +28,7 @@ use std::ffi::c_void;
 use std::sync::{Mutex, OnceLock};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
-    BOOL, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    BOOL, COLORREF, GENERIC_WRITE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
@@ -32,6 +36,8 @@ use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::Graphics::Imaging::*;
+use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW, LoadLibraryW};
 use windows::Win32::System::Registry::*;
@@ -95,6 +101,8 @@ struct State {
     hover: i32,
     spacing: f32,
     hwnd_raw: isize,
+    /// `--foto <path>` screenshot destination, if any.
+    foto: Option<String>,
 }
 
 impl State {
@@ -117,6 +125,7 @@ impl State {
             hover: -1,
             spacing: 1.0,
             hwnd_raw: 0,
+            foto: None,
         }
     }
 }
@@ -140,6 +149,104 @@ fn u16s(s: &str) -> Vec<u16> {
 }
 fn w16z(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Encode top-down 32bpp BGRA pixels as PNG with WIC.
+fn encode_png_bytes(bgra: &[u8], w: i32, h: i32, path: &str) -> bool {
+    unsafe {
+        let wic: IWICImagingFactory = match CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) {
+            Ok(f) => f,
+            Err(_) => return false,
+        };
+        let wb = match wic.CreateBitmapFromMemory(w as u32, h as u32, &GUID_WICPixelFormat32bppBGRA, (w * 4) as u32, bgra) {
+            Ok(b) => b,
+            Err(_) => return false,
+        };
+        let stream = match wic.CreateStream() {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+        let pw = w16z(path);
+        if stream.InitializeFromFilename(PCWSTR(pw.as_ptr()), GENERIC_WRITE.0).is_err() {
+            return false;
+        }
+        let enc = match wic.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null()) {
+            Ok(e) => e,
+            Err(_) => return false,
+        };
+        if enc.Initialize(&stream, WICBitmapEncoderNoCache).is_err() {
+            return false;
+        }
+        let mut fe_opt: Option<IWICBitmapFrameEncode> = None;
+        if enc.CreateNewFrame(&mut fe_opt, std::ptr::null_mut()).is_err() {
+            return false;
+        }
+        let Some(fe) = fe_opt else {
+            return false;
+        };
+        if fe.Initialize(None).is_err() {
+            return false;
+        }
+        if fe.SetSize(w as u32, h as u32).is_err() {
+            return false;
+        }
+        let mut fmt = GUID_WICPixelFormat32bppBGRA;
+        if fe.SetPixelFormat(&mut fmt).is_err() {
+            return false;
+        }
+        if fe.WriteSource(&wb, std::ptr::null()).is_err() {
+            return false;
+        }
+        fe.Commit().is_ok() && enc.Commit().is_ok()
+    }
+}
+
+/// Capture the whole window (including the RichEdit child, via
+/// `PrintWindow` with `PW_RENDERFULLCONTENT`) and save it as PNG.
+/// Falls back to a screen `BitBlt` of the window rectangle.
+fn capture_window_png(hwnd: HWND, path: &str) -> bool {
+    unsafe {
+        let mut rc = RECT::default();
+        if GetWindowRect(hwnd, &mut rc).is_err() {
+            return false;
+        }
+        let w = rc.right - rc.left;
+        let h = rc.bottom - rc.top;
+        if w <= 0 || h <= 0 {
+            return false;
+        }
+        let screen = GetDC(HWND::default());
+        if screen.is_invalid() {
+            return false;
+        }
+        let mem = CreateCompatibleDC(screen);
+        let bmp = CreateCompatibleBitmap(screen, w, h);
+        let old = SelectObject(mem, bmp);
+        let mut ok = PrintWindow(hwnd, mem, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool();
+        if !ok {
+            ok = BitBlt(mem, 0, 0, w, h, screen, rc.left, rc.top, SRCCOPY).is_ok();
+        }
+        let mut done = false;
+        if ok {
+            let mut bi = BITMAPINFO::default();
+            bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bi.bmiHeader.biWidth = w;
+            bi.bmiHeader.biHeight = -h; // top-down
+            bi.bmiHeader.biPlanes = 1;
+            bi.bmiHeader.biBitCount = 32;
+            bi.bmiHeader.biCompression = BI_RGB.0;
+            let mut buf = vec![0u8; (w * h * 4) as usize];
+            let lines = GetDIBits(mem, bmp, 0, h as u32, Some(buf.as_mut_ptr() as *mut _), &mut bi, DIB_RGB_COLORS);
+            if lines == h {
+                done = encode_png_bytes(&buf, w, h, path);
+            }
+        }
+        SelectObject(mem, old);
+        let _ = DeleteObject(bmp);
+        let _ = DeleteDC(mem);
+        let _ = ReleaseDC(HWND::default(), screen);
+        done
+    }
 }
 fn rgb(r: u32, g: u32, b: u32, a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F { r: r as f32 / 255.0, g: g as f32 / 255.0, b: b as f32 / 255.0, a }
@@ -1271,6 +1378,15 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, m: u32, w: WPARAM, l: LPARAM) -> 
             }
             LRESULT(0)
         }
+        WM_TIMER => {
+            let _ = KillTimer(hwnd, 1);
+            let path = state().lock().unwrap().foto.clone();
+            if let Some(path) = path {
+                capture_window_png(hwnd, &path);
+            }
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
         WM_NOTIFY => {
             let n = l.0 as *const NMHDR;
             if (*n).code == EN_SELCHANGE {
@@ -1457,6 +1573,13 @@ fn main() -> windows::core::Result<()> {
         DragAcceptFiles(edit, false);
 
         let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
+        // `--foto <path>`: screenshot mode — like the original's
+        // `FotoTick`, wait 1.5 s for the window to paint, then
+        // capture the window to PNG and close.
+        let foto = args.windows(2).find(|w| w[0] == "--foto").map(|w| w[1].clone());
+        if let Some(path) = &foto {
+            state().lock().unwrap().foto = Some(path.clone());
+        }
         if let Some(f) = args.first() {
             if f != "--foto" && !load_file(hwnd, f) {
                 let _ = MessageBoxW(hwnd, w!("Não foi possível abrir o documento."), w!("TextEdit"), MB_OK | MB_ICONERROR);
@@ -1466,6 +1589,9 @@ fn main() -> windows::core::Result<()> {
         set_title(hwnd);
         let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
         let _ = SetFocus(edit);
+        if foto.is_some() {
+            let _ = SetTimer(hwnd, 1, 1500, None);
+        }
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {

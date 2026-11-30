@@ -15,10 +15,15 @@
 //! - No Finder `gfx`/`shadow`/`textfield`/`tahoe` chrome: the window
 //!   uses the normal Windows title bar, and text input is plain
 //!   `WM_CHAR` in the search box only.
-//! - Volume/brightness sliders store the value only — they do not
-//!   drive Core Audio / display hardware (see `sistema.rs`).
-//! - Wi-Fi connect is display-only (see `radios::wifi_connect`);
-//!   Bluetooth device search is not ported (see `radios.rs`).
+//! - Volume/brightness sliders drive the real hardware
+//!   (`sistema::volume` / `set_volume`, `muted` / `set_mute`,
+//!   `brightness` / `set_brightness`); the stored value is only a
+//!   fallback when the hardware does not answer (no audio endpoint,
+//!   or a monitor without DDC/CI brightness).
+//! - Wi-Fi connect uses the real WLAN API (`radios::wifi_connect`);
+//!   the Bluetooth page still shows a placeholder (see `radios.rs`)
+//!   — the enumeration itself (`radios::bluetooth_devices`) is ported
+//!   but not yet wired into the page.
 //! - No wallpaper application, printer enumeration or user
 //!   management; those pages show the stored setting or "—".
 
@@ -496,6 +501,26 @@ fn slider_value_from_x(r: &D2D_RECT_F, x: f32) -> i32 {
     (f * 100.0).round() as i32
 }
 
+/// Push a volume/mute/brightness change to the real hardware when
+/// the user moves a slider or flips the mute toggle. Other keys are
+/// store-only and are ignored here.
+fn apply_hardware(key: &str, value: &str) {
+    match key {
+        "volume" => {
+            if let Ok(v) = value.parse::<i32>() {
+                sistema::set_volume(v as f32 / 100.0);
+            }
+        }
+        "mute" => sistema::set_mute(value == "1"),
+        "brilho" => {
+            if let Ok(v) = value.parse::<i32>() {
+                sistema::set_brightness(v as f32 / 100.0);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn on_click(x: f32, y: f32) {
     let st = state();
     // search box
@@ -566,6 +591,7 @@ fn on_click(x: f32, y: f32) {
                     Row::Toggle { key, .. } => {
                         let v = !st.get_bool(key);
                         st.set(key, if v { "1".into() } else { "0".into() });
+                        apply_hardware(key, if v { "1" } else { "0" });
                         if *key == "wifi_on" && page.id == "wifi" {
                             st.networks_scanned = false;
                             st.scan_wifi();
@@ -576,6 +602,7 @@ fn on_click(x: f32, y: f32) {
                     Row::Slider { key, .. } => {
                         let v = slider_value_from_x(&r, x);
                         st.set(key, v.to_string());
+                        apply_hardware(key, &v.to_string());
                         st.dragging = Some(key);
                         invalidate();
                         return;
@@ -675,6 +702,20 @@ fn main() -> windows::core::Result<()> {
             sys: sistema::gather(),
         };
         st.load();
+        // Sync the stored volume/mute/brightness from the real
+        // hardware when it answers (the stored values are only a
+        // fallback for machines without an audio endpoint or a
+        // DDC/CI monitor).
+        if let Some(v) = sistema::volume() {
+            st.settings.insert("volume".to_string(), ((v * 100.0).round() as i32).to_string());
+        }
+        if let Some(m) = sistema::muted() {
+            st.settings.insert("mute".to_string(), if m { "1".to_string() } else { "0".to_string() });
+        }
+        if let Some(b) = sistema::brightness() {
+            st.settings.insert("brilho".to_string(), ((b * 100.0).round() as i32).to_string());
+        }
+        st.save();
         *g_cell().get() = Some(st);
         {
             let st = state();
@@ -767,6 +808,7 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                                         let r = rect(x0 + 16.0, ry, x1 - 16.0, ry + rh);
                                         let v = slider_value_from_x(&r, x);
                                         st.set(key, v.to_string());
+                                        apply_hardware(key, &v.to_string());
                                         invalidate();
                                     }
                                 }

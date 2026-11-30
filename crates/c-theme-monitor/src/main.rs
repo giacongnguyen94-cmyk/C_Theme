@@ -13,11 +13,20 @@
 //! memory from `GlobalMemoryStatusEx`.
 //!
 //! Gaps vs the original (kept honest, not faked):
-//! - GPU %, GPU time/memory, energy impact, disk bytes and network
-//!   connections need PDH / ETW / DXGI counters that are not exposed
-//!   by the `windows` crate features used here: those columns show
-//!   "—" and the Energia / Disco / Rede / GPU tabs say so. CPU and
-//!   Memória tabs are fully live.
+//! - GPU, energy, disk and network columns are real: per-process
+//!   GPU utilisation / GPU memory / GPU time come from PDH
+//!   (`\GPU Engine(*)\Utilization Percentage`,
+//!   `\GPU Engine(*)\Running Time`,
+//!   `\GPU Process Memory(*)\Dedicated Usage`,
+//!   `\GPU Adapter Memory(*)\Dedicated Usage`);
+//!   disk bytes/ops come from `GetProcessIoCounters`; energy
+//!   impact is the original's formula (`%CPU + IO MB/s * 0.5`);
+//!   connections are counted with `GetExtendedTcpTable` /
+//!   `GetExtendedUdpTable` (IPv4 + IPv6).
+//! - No per-process "App Nap" state (the original queries
+//!   `QueryProcessState` — no documented Rust binding here) and no
+//!   DXGI adapter name / total VRAM (the PDH adapter counter gives
+//!   used dedicated memory only).
 //! - No per-process user name (needs token lookup) — the "Usuário"
 //!   column shows "—".
 //! - No process icons (the original draws app icons via WIC/PNG).
@@ -26,18 +35,20 @@ use std::cell::UnsafeCell;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, BOOL, FILETIME, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::core::{w, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, BOOL, ERROR_SUCCESS, FILETIME, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
+use windows::Win32::NetworkManagement::IpHelper::*;
 use windows::Win32::System::Diagnostics::ToolHelp::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Performance::*;
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows::Win32::System::SystemInformation::{GetSystemInfo, GlobalMemoryStatusEx, MEMORYSTATUSEX, SYSTEM_INFO};
-use windows::Win32::System::Threading::{GetProcessTimes, GetSystemTimes, OpenProcess, TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, PROCESS_VM_READ};
+use windows::Win32::System::Threading::{GetProcessIoCounters, GetProcessTimes, GetSystemTimes, OpenProcess, TerminateProcess, IO_COUNTERS, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, PROCESS_VM_READ};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const CLASS_NAME: PCWSTR = w!("CThemeMonitor");
@@ -55,10 +66,235 @@ struct Proc {
     threads: u32,
     cpu: f32,
     mem: u64,
+    gpu: f32,
+    gpu_mem: u64,
+    gpu_time: u64, // running time, 100 ns ticks (PDH raw)
+    engine: String,
+    energy: f64,
+    rd_bytes: u64,
+    wr_bytes: u64,
+    rd_ops: u64,
+    wr_ops: u64,
+    conns: u32,
 }
 
 fn ft_to_u64(f: FILETIME) -> u64 {
     ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64
+}
+
+/// Per-process GPU data sampled from PDH.
+#[derive(Default)]
+struct GpuData {
+    pct: f32,
+    time: u64,
+    mem: u64,
+    engine: String,
+}
+
+fn wide_pc(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn pwstr_to_string(p: PWSTR) -> String {
+    unsafe {
+        if p.0.is_null() {
+            return String::new();
+        }
+        let mut len = 0usize;
+        while *p.0.add(len) != 0 {
+            len += 1;
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(p.0, len))
+    }
+}
+
+/// Formatted (`PDH_FMT_DOUBLE`) counter array: (instance, value).
+fn pdh_fmt_array(counter: isize) -> Vec<(String, f64)> {
+    unsafe {
+        let mut size = 0u32;
+        let mut count = 0u32;
+        if PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut size, &mut count, None) != PDH_MORE_DATA
+            || size == 0
+        {
+            return Vec::new();
+        }
+        let mut buf = vec![0u8; size as usize];
+        let items = buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
+        if PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut size, &mut count, Some(items)) != ERROR_SUCCESS.0 {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for i in 0..count as usize {
+            let it = &*items.add(i);
+            let v = if it.FmtValue.CStatus == PDH_CSTATUS_VALID_DATA || it.FmtValue.CStatus == PDH_CSTATUS_NEW_DATA {
+                it.FmtValue.Anonymous.doubleValue
+            } else {
+                0.0
+            };
+            out.push((pwstr_to_string(it.szName), v));
+        }
+        out
+    }
+}
+
+/// Raw counter array: (instance, first raw value).
+fn pdh_raw_array(counter: isize) -> Vec<(String, i64)> {
+    unsafe {
+        let mut size = 0u32;
+        let mut count = 0u32;
+        if PdhGetRawCounterArrayW(counter, &mut size, &mut count, None) != PDH_MORE_DATA || size == 0 {
+            return Vec::new();
+        }
+        let mut buf = vec![0u8; size as usize];
+        let items = buf.as_mut_ptr() as *mut PDH_RAW_COUNTER_ITEM_W;
+        if PdhGetRawCounterArrayW(counter, &mut size, &mut count, Some(items)) != ERROR_SUCCESS.0 {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for i in 0..count as usize {
+            let it = &*items.add(i);
+            out.push((pwstr_to_string(it.szName), it.RawValue.FirstValue));
+        }
+        out
+    }
+}
+
+/// GPU counter instance names look like
+/// `pid_1234_luid_0x00000000_0x000030A9_phys_0_eng_0_engtype_3D`.
+fn pid_of(inst: &str) -> u32 {
+    inst.find("pid_")
+        .and_then(|i| {
+            let rest = &inst[i + 4..];
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            digits.parse().ok()
+        })
+        .unwrap_or(0)
+}
+
+fn eng_of(inst: &str) -> String {
+    inst.find("engtype_")
+        .map(|i| inst[i + 8..].to_string())
+        .unwrap_or_default()
+}
+
+fn eng_name(t: &str) -> String {
+    if t == "3D" {
+        "3D".to_string()
+    } else if let Some(rest) = t.strip_prefix("VideoDecode") {
+        let _ = rest;
+        "Vídeo (decodificação)".to_string()
+    } else if t.starts_with("VideoEncode") {
+        "Vídeo (codificação)".to_string()
+    } else if t.starts_with("VideoProcessing") {
+        "Processamento de vídeo".to_string()
+    } else if t.starts_with("Copy") {
+        "Cópia".to_string()
+    } else if t.starts_with("Compute") {
+        "Computação".to_string()
+    } else if t.starts_with("Security") {
+        "Segurança".to_string()
+    } else {
+        t.to_string()
+    }
+}
+
+/// Count TCP + UDP sockets per pid (IPv4 + IPv6), like the
+/// original's `CountConnections`.
+fn count_connections() -> HashMap<u32, u32> {
+    let mut map: HashMap<u32, u32> = HashMap::new();
+    let mut add = |pid: u32| {
+        if pid != 0 {
+            *map.entry(pid).or_insert(0) += 1;
+        }
+    };
+    unsafe {
+        for fam in [2u32, 23u32] {
+            // AF_INET = 2, AF_INET6 = 23.
+            let mut sz = 0u32;
+            let _ = GetExtendedTcpTable(None, &mut sz, BOOL::from(false), fam, TCP_TABLE_OWNER_PID_ALL, 0);
+            if sz > 0 {
+                let mut buf = vec![0u8; sz as usize + 4096];
+                let mut sz2 = buf.len() as u32;
+                if GetExtendedTcpTable(
+                    Some(buf.as_mut_ptr() as *mut _),
+                    &mut sz2,
+                    BOOL::from(false),
+                    fam,
+                    TCP_TABLE_OWNER_PID_ALL,
+                    0,
+                ) == ERROR_SUCCESS.0
+                {
+                    let n = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+                    let base = buf.as_ptr().add(4);
+                    if fam == 2 {
+                        let row = std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
+                        for i in 0..n {
+                            let r = &*(base.add(i * row) as *const MIB_TCPROW_OWNER_PID);
+                            add(r.dwOwningPid);
+                        }
+                    } else {
+                        let row = std::mem::size_of::<MIB_TCP6ROW_OWNER_PID>();
+                        for i in 0..n {
+                            let r = &*(base.add(i * row) as *const MIB_TCP6ROW_OWNER_PID);
+                            add(r.dwOwningPid);
+                        }
+                    }
+                }
+            }
+            let mut sz = 0u32;
+            let _ = GetExtendedUdpTable(None, &mut sz, BOOL::from(false), fam, UDP_TABLE_OWNER_PID, 0);
+            if sz > 0 {
+                let mut buf = vec![0u8; sz as usize + 4096];
+                let mut sz2 = buf.len() as u32;
+                if GetExtendedUdpTable(
+                    Some(buf.as_mut_ptr() as *mut _),
+                    &mut sz2,
+                    BOOL::from(false),
+                    fam,
+                    UDP_TABLE_OWNER_PID,
+                    0,
+                ) == ERROR_SUCCESS.0
+                {
+                    let n = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+                    let base = buf.as_ptr().add(4);
+                    if fam == 2 {
+                        let row = std::mem::size_of::<MIB_UDPROW_OWNER_PID>();
+                        for i in 0..n {
+                            let r = &*(base.add(i * row) as *const MIB_UDPROW_OWNER_PID);
+                            add(r.dwOwningPid);
+                        }
+                    } else {
+                        let row = std::mem::size_of::<MIB_UDP6ROW_OWNER_PID>();
+                        for i in 0..n {
+                            let r = &*(base.add(i * row) as *const MIB_UDP6ROW_OWNER_PID);
+                            add(r.dwOwningPid);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    map
+}
+
+fn fmt_gpu_time(ticks: u64) -> String {
+    let secs = ticks / 10_000_000;
+    if secs < 60 {
+        format!("{} s", secs)
+    } else if secs < 3600 {
+        format!("{}:{:02}", secs / 60, secs % 60)
+    } else {
+        format!("{}:{:02}:{:02}", secs / 3600, (secs / 60) % 60, secs % 60)
+    }
+}
+
+/// Header height: the GPU tab shows a live GPU summary line.
+fn head_y(tab: usize) -> f32 {
+    if tab == 5 {
+        112.0
+    } else {
+        96.0
+    }
 }
 
 struct UiState {
@@ -81,10 +317,101 @@ struct UiState {
     search_focus: bool,
     confirm_kill: bool,
     scroll: f32,
+    gpu_query: isize,
+    gpu_util: isize,
+    gpu_time_c: isize,
+    gpu_mem_c: isize,
+    gpu_adapt_c: isize,
+    gpu_total: f64,
+    gpu_used_mem: u64,
+    gpu_ok: bool,
+    prev_io: HashMap<u32, (u64, u64)>,
+    last_sample: Option<std::time::Instant>,
 }
 
 impl UiState {
+    /// Open the PDH query and add the four GPU counters. The first
+    /// `PdhCollectQueryData` only seeds the counters; formatted
+    /// values become valid from the second sample on.
+    fn gpu_init(&mut self) {
+        unsafe {
+            let mut q: isize = 0;
+            if PdhOpenQueryW(PCWSTR::null(), 0, &mut q) != ERROR_SUCCESS.0 || q == 0 {
+                return;
+            }
+            let add = |q: isize, path: &str| -> isize {
+                let w = wide_pc(path);
+                let mut c: isize = 0;
+                if PdhAddEnglishCounterW(q, PCWSTR(w.as_ptr()), 0, &mut c) == ERROR_SUCCESS.0 {
+                    c
+                } else {
+                    0
+                }
+            };
+            self.gpu_query = q;
+            self.gpu_util = add(q, "\\GPU Engine(*)\\Utilization Percentage");
+            self.gpu_time_c = add(q, "\\GPU Engine(*)\\Running Time");
+            self.gpu_mem_c = add(q, "\\GPU Process Memory(*)\\Dedicated Usage");
+            self.gpu_adapt_c = add(q, "\\GPU Adapter Memory(*)\\Dedicated Usage");
+            self.gpu_ok = self.gpu_util != 0;
+        }
+    }
+
+    /// Collect the PDH GPU counters once; returns per-pid data and
+    /// updates the total GPU utilisation (max engine total, like
+    /// the original) and the used dedicated adapter memory.
+    fn gpu_sample(&mut self) -> HashMap<u32, GpuData> {
+        let mut map: HashMap<u32, GpuData> = HashMap::new();
+        if self.gpu_query == 0 {
+            return map;
+        }
+        unsafe {
+            let _ = PdhCollectQueryData(self.gpu_query);
+        }
+        let mut engine_totals: HashMap<String, f64> = HashMap::new();
+        for (inst, v) in pdh_fmt_array(self.gpu_util) {
+            let pid = pid_of(&inst);
+            if pid == 0 {
+                continue;
+            }
+            let e = eng_of(&inst);
+            *engine_totals.entry(e.clone()).or_insert(0.0) += v;
+            let d = map.entry(pid).or_default();
+            d.pct += v as f32;
+            if d.engine.is_empty() {
+                d.engine = eng_name(&e);
+            }
+        }
+        self.gpu_total = engine_totals.values().cloned().fold(0.0f64, f64::max);
+        for (inst, v) in pdh_raw_array(self.gpu_time_c) {
+            let pid = pid_of(&inst);
+            if pid != 0 {
+                map.entry(pid).or_default().time += v.max(0) as u64;
+            }
+        }
+        for (inst, v) in pdh_raw_array(self.gpu_mem_c) {
+            let pid = pid_of(&inst);
+            if pid != 0 {
+                map.entry(pid).or_default().mem += v.max(0) as u64;
+            }
+        }
+        self.gpu_used_mem = pdh_raw_array(self.gpu_adapt_c)
+            .into_iter()
+            .map(|(_, v)| v.max(0) as u64)
+            .max()
+            .unwrap_or(0);
+        map
+    }
+
     fn sample(&mut self) {
+        let now = std::time::Instant::now();
+        let elapsed = self
+            .last_sample
+            .map(|t| now.duration_since(t).as_secs_f64())
+            .unwrap_or(0.0);
+        self.last_sample = Some(now);
+        let gpu = self.gpu_sample();
+        let conns = count_connections();
         // system times
         let mut idle = FILETIME::default();
         let mut kern = FILETIME::default();
@@ -115,6 +442,7 @@ impl UiState {
         // processes
         let mut procs: Vec<Proc> = Vec::new();
         let mut new_prev: HashMap<u32, u64> = HashMap::new();
+        let mut new_io: HashMap<u32, (u64, u64)> = HashMap::new();
         unsafe {
             if let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
                 let mut pe = PROCESSENTRY32W::default();
@@ -126,7 +454,18 @@ impl UiState {
                         let pid = pe.th32ProcessID;
                         let mut cpu = 0.0f32;
                         let mut mem = 0u64;
+                        let mut rd = 0u64;
+                        let mut wr = 0u64;
+                        let mut rd_ops = 0u64;
+                        let mut wr_ops = 0u64;
                         if let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                            let mut io = IO_COUNTERS::default();
+                            if GetProcessIoCounters(h, &mut io).is_ok() {
+                                rd = io.ReadTransferCount;
+                                wr = io.WriteTransferCount;
+                                rd_ops = io.ReadOperationCount;
+                                wr_ops = io.WriteOperationCount;
+                            }
                             let mut cr = FILETIME::default();
                             let mut ex = FILETIME::default();
                             let mut k = FILETIME::default();
@@ -152,7 +491,31 @@ impl UiState {
                             }
                             let _ = CloseHandle(h);
                         }
-                        procs.push(Proc { pid, name, threads: pe.cntThreads, cpu, mem });
+                        // Energy impact, the original's formula:
+                        // `%CPU + IO MB/s * 0.5`.
+                        let (prd, pwr) = self.prev_io.get(&pid).copied().unwrap_or((0, 0));
+                        let io_delta = rd.saturating_sub(prd) + wr.saturating_sub(pwr);
+                        let io_mbs = if elapsed > 0.0 { io_delta as f64 / elapsed / 1_000_000.0 } else { 0.0 };
+                        let energy = cpu as f64 + io_mbs * 0.5;
+                        new_io.insert(pid, (rd, wr));
+                        let g = gpu.get(&pid);
+                        procs.push(Proc {
+                            pid,
+                            name,
+                            threads: pe.cntThreads,
+                            cpu,
+                            mem,
+                            gpu: g.map(|d| d.pct).unwrap_or(0.0),
+                            gpu_mem: g.map(|d| d.mem).unwrap_or(0),
+                            gpu_time: g.map(|d| d.time).unwrap_or(0),
+                            engine: g.map(|d| d.engine.clone()).unwrap_or_default(),
+                            energy,
+                            rd_bytes: rd,
+                            wr_bytes: wr,
+                            rd_ops,
+                            wr_ops,
+                            conns: conns.get(&pid).copied().unwrap_or(0),
+                        });
                         if Process32NextW(snap, &mut pe).is_err() {
                             break;
                         }
@@ -162,9 +525,14 @@ impl UiState {
             }
         }
         self.prev_proc = new_prev;
+        self.prev_io = new_io;
         // sort per tab
         match self.tab {
             1 => procs.sort_by(|a, b| b.mem.cmp(&a.mem)),
+            2 => procs.sort_by(|a, b| b.energy.partial_cmp(&a.energy).unwrap_or(std::cmp::Ordering::Equal)),
+            3 => procs.sort_by(|a, b| (b.rd_bytes + b.wr_bytes).cmp(&(a.rd_bytes + a.wr_bytes))),
+            4 => procs.sort_by(|a, b| b.conns.cmp(&a.conns)),
+            5 => procs.sort_by(|a, b| b.gpu.partial_cmp(&a.gpu).unwrap_or(std::cmp::Ordering::Equal)),
             _ => procs.sort_by(|a, b| b.cpu.partial_cmp(&a.cpu).unwrap_or(std::cmp::Ordering::Equal)),
         }
         self.procs = procs;
@@ -337,10 +705,10 @@ fn columns(tab: usize) -> Vec<(&'static str, f32)> {
     match tab {
         0 => vec![("Nome do Processo", 0.0), ("% CPU", 120.0), ("Threads", 80.0), ("PID", 70.0)],
         1 => vec![("Nome do Processo", 0.0), ("Memória", 120.0), ("Threads", 80.0), ("PID", 70.0)],
-        2 => vec![("Nome do Processo", 0.0), ("Impacto Energético", 160.0), ("% CPU", 90.0), ("PID", 70.0)],
-        3 => vec![("Nome do Processo", 0.0), ("Bytes Gravados", 140.0), ("Bytes Lidos", 120.0), ("PID", 70.0)],
-        4 => vec![("Nome do Processo", 0.0), ("Conexões", 110.0), ("Bytes Enviados", 140.0), ("PID", 70.0)],
-        _ => vec![("Nome do Processo", 0.0), ("% GPU", 90.0), ("Memória da GPU", 150.0), ("PID", 70.0)],
+        2 => vec![("Nome do Processo", 0.0), ("Impacto Energético", 150.0), ("% CPU", 80.0), ("% GPU", 80.0), ("PID", 70.0)],
+        3 => vec![("Nome do Processo", 0.0), ("Bytes Gravados", 130.0), ("Bytes Lidos", 110.0), ("Gravações", 100.0), ("Leituras", 100.0), ("PID", 70.0)],
+        4 => vec![("Nome do Processo", 0.0), ("Conexões", 100.0), ("Bytes Gravados", 130.0), ("Bytes Lidos", 110.0), ("PID", 70.0)],
+        _ => vec![("Nome do Processo", 0.0), ("% GPU", 80.0), ("Tempo de GPU", 120.0), ("Memória da GPU", 140.0), ("Motor", 150.0), ("PID", 70.0)],
     }
 }
 
@@ -423,13 +791,18 @@ fn render(hwnd: HWND) {
     let frac = if st.mem_total > 0 { st.mem_used as f32 / st.mem_total as f32 } else { 0.0 };
     let mc = if frac > 0.9 { p.red } else if frac > 0.75 { rgb(255, 159, 10) } else { p.green };
     fill_rounded(&rt, &rect(bx, gy + 26.0, bx + bw * frac, gy + 34.0), 4.0, &mc);
-    // note for counter-less tabs
-    if st.tab >= 2 {
-        draw_text(&rt, st, "Contadores de GPU, energia, disco e rede exigem PDH/ETW — não disponíveis nesta passagem; as colunas mostram “—”.", &rect(16.0, 92.0, cw - 16.0, 112.0), 11.0, false, &p.sub, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    // live GPU summary on the GPU tab
+    if st.tab == 5 {
+        let gpu_line = if st.gpu_ok {
+            format!("GPU: {:.0}% — {} de memória dedicada em uso.", st.gpu_total, fmt_bytes(st.gpu_used_mem))
+        } else {
+            "Contadores de GPU (PDH) indisponíveis neste sistema.".to_string()
+        };
+        draw_text(&rt, st, &gpu_line, &rect(16.0, 92.0, cw - 16.0, 112.0), 11.0, false, &p.sub, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     }
     // column headers
     let cols = columns(st.tab);
-    let head_y = if st.tab >= 2 { 112.0 } else { 96.0 };
+    let head_y = head_y(st.tab);
     let mut cx = 24.0;
     let total_fixed: f32 = cols.iter().skip(1).map(|c| c.1).sum();
     let name_w = cw - 24.0 - total_fixed - 16.0;
@@ -465,10 +838,24 @@ fn render(hwnd: HWND) {
                     (1, 1) => fmt_bytes(pr.mem),
                     (1, 2) => pr.threads.to_string(),
                     (1, 3) => pr.pid.to_string(),
-                    (2, 1) => "—".into(),
+                    (2, 1) => format!("{:.1}", pr.energy),
                     (2, 2) => format!("{:.1}%", pr.cpu),
-                    (2, 3) => pr.pid.to_string(),
-                    (_, 3) => pr.pid.to_string(),
+                    (2, 3) => format!("{:.1}%", pr.gpu),
+                    (2, 4) => pr.pid.to_string(),
+                    (3, 1) => fmt_bytes(pr.wr_bytes),
+                    (3, 2) => fmt_bytes(pr.rd_bytes),
+                    (3, 3) => pr.wr_ops.to_string(),
+                    (3, 4) => pr.rd_ops.to_string(),
+                    (3, 5) => pr.pid.to_string(),
+                    (4, 1) => pr.conns.to_string(),
+                    (4, 2) => fmt_bytes(pr.wr_bytes),
+                    (4, 3) => fmt_bytes(pr.rd_bytes),
+                    (4, 4) => pr.pid.to_string(),
+                    (5, 1) => format!("{:.1}%", pr.gpu),
+                    (5, 2) => fmt_gpu_time(pr.gpu_time),
+                    (5, 3) => fmt_bytes(pr.gpu_mem),
+                    (5, 4) => pr.engine.clone(),
+                    (5, 5) => pr.pid.to_string(),
                     _ => "—".into(),
                 };
                 draw_text(&rt, st, &val, &rect(cx, y, cx + cwcol, y + row_h), 12.0, false, &p.text, if ci == 0 { DWRITE_TEXT_ALIGNMENT_LEADING } else { DWRITE_TEXT_ALIGNMENT_TRAILING }, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -536,7 +923,7 @@ fn on_click(x: f32, y: f32) {
         invalidate();
         return;
     }
-    let head_y = if st.tab >= 2 { 112.0 } else { 96.0 };
+    let head_y = head_y(st.tab);
     let rows = st.shown();
     let mut ry = head_y + 28.0 - st.scroll;
     for i in 0..rows.len() {
@@ -616,7 +1003,18 @@ fn main() -> windows::core::Result<()> {
             search_focus: false,
             confirm_kill: false,
             scroll: 0.0,
+            gpu_query: 0,
+            gpu_util: 0,
+            gpu_time_c: 0,
+            gpu_mem_c: 0,
+            gpu_adapt_c: 0,
+            gpu_total: 0.0,
+            gpu_used_mem: 0,
+            gpu_ok: false,
+            prev_io: HashMap::new(),
+            last_sample: None,
         };
+        st.gpu_init();
         st.sample();
         *g_cell().get() = Some(st);
         let _ = SetTimer(hwnd0, 1, 1000, None);
@@ -684,7 +1082,7 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                     let (x, y) = mouse_xy(lparam);
                     let st = state();
                     let (cw, _) = client_size(hwnd);
-                    let head_y = if st.tab >= 2 { 112.0 } else { 96.0 };
+                    let head_y = head_y(st.tab);
                     let rows = st.shown();
                     let mut ry = head_y + 28.0 - st.scroll;
                     let mut hid = -1;

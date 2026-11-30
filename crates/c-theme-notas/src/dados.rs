@@ -17,16 +17,92 @@
 //! `NewNote` / `RemoveNote` / `FindFolder` / `FolderName` /
 //! `Serialize` / `Deserialize` map to the functions below. The
 //! original also stores per-paragraph styles, lists, tables and
-//! attachments; this port stores plain-text paragraphs only — see
-//! `editor.rs` for what the rich-text surface keeps as a stub.
+//! attachments. `Para` carries those attributes in memory
+//! (see the constants below, ported from `src/notas/notas.h`);
+//! the on-disk format still stores plain text only, so styles do
+//! not survive a save/reload yet — see `editor.rs`.
 
 use std::path::PathBuf;
 
-/// One paragraph of a note (plain text in this port; the original's
-/// `Para` also carries style / list / table attributes).
-#[derive(Clone, Debug, Default)]
+/// Paragraph styles (`Style` in `src/notas/notas.h`): title 24pt,
+/// heading 18pt, subheading 14pt, body 13pt, mono 12pt Consolas.
+pub const S_TITLE: u8 = 0;
+pub const S_HEADING: u8 = 1;
+pub const S_SUBHEADING: u8 = 2;
+pub const S_BODY: u8 = 3;
+pub const S_MONO: u8 = 4;
+
+/// List kinds (`ListKind` in `src/notas/notas.h`).
+pub const L_NONE: u8 = 0;
+pub const L_BULLET: u8 = 1;
+pub const L_DASH: u8 = 2;
+pub const L_NUMBER: u8 = 3;
+pub const L_CHECK: u8 = 4;
+
+/// Per-character attribute bits (`A_*` in `src/notas/notas.h`).
+/// Bits 4-6 hold the highlight colour index (0 = none, 1..=5).
+pub const A_BOLD: u8 = 1;
+pub const A_ITALIC: u8 = 2;
+pub const A_UNDER: u8 = 4;
+pub const A_STRIKE: u8 = 8;
+pub const HI_COUNT: usize = 5;
+
+/// Paragraph kinds (`Kind` in `src/notas/notas.h`).
+pub const K_TEXT: u8 = 0;
+pub const K_ROW: u8 = 1;
+pub const K_FILE: u8 = 2;
+
+/// Highlight index stored in bits 4-6 of an attr byte.
+pub fn hi_of(a: u8) -> u8 {
+    (a >> 4) & 7
+}
+
+/// Set the highlight index (0 = none) of an attr byte, keeping the
+/// bold/italic/underline/strikethrough bits.
+pub fn with_hi(a: u8, h: u8) -> u8 {
+    (a & 0x0F) | ((h & 7) << 4)
+}
+
+/// One paragraph of a note: plain text plus the original's
+/// per-character attribute bytes (`at`, one per character) and
+/// paragraph style / list / indent / table / attachment fields.
+#[derive(Clone, Debug)]
 pub struct Para {
     pub text: String,
+    /// Per-character attribute bytes, indexed by character (not
+    /// byte) position; `at.len()` should equal `text.chars().count()`.
+    pub at: Vec<u8>,
+    /// Paragraph style: `S_TITLE` .. `S_MONO`.
+    pub style: u8,
+    /// List kind: `L_NONE` .. `L_CHECK`.
+    pub list: u8,
+    /// Indent level, 0..=8.
+    pub indent: u8,
+    /// Checklist state (only meaningful when `list == L_CHECK`).
+    pub checked: bool,
+    /// Heading collapsed (only meaningful for heading styles).
+    pub collapsed: bool,
+    /// Paragraph kind: `K_TEXT`, `K_ROW` (table row, cells separated
+    /// by `\t`) or `K_FILE` (attachment, see `src`).
+    pub kind: u8,
+    /// Attachment path, only meaningful when `kind == K_FILE`.
+    pub src: String,
+}
+
+impl Default for Para {
+    fn default() -> Para {
+        Para {
+            text: String::new(),
+            at: Vec::new(),
+            style: S_BODY,
+            list: L_NONE,
+            indent: 0,
+            checked: false,
+            collapsed: false,
+            kind: K_TEXT,
+            src: String::new(),
+        }
+    }
 }
 
 /// A note: id, folder, title, body paragraphs, last-modified time
@@ -49,7 +125,7 @@ impl Note {
         self.paras.iter().map(|p| p.text.as_str()).collect::<Vec<_>>().join("\n")
     }
     pub fn set_body_text(&mut self, text: &str) {
-        self.paras = text.split('\n').map(|l| Para { text: l.to_string() }).collect();
+        self.paras = text.split('\n').map(|l| Para { text: l.to_string(), ..Default::default() }).collect();
         if self.paras.is_empty() {
             self.paras.push(Para::default());
         }
@@ -151,7 +227,7 @@ pub fn deserialize(text: &str) -> (Vec<NFolder>, Vec<Note>) {
             }
         } else if f.len() >= 2 && f[0] == "B" {
             if let Some(n) = notes.last_mut() {
-                n.paras.push(Para { text: unesc(f[1]) });
+                n.paras.push(Para { text: unesc(f[1]), ..Default::default() });
             }
         }
     }

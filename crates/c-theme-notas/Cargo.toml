@@ -9,4 +9,10 @@ windows = { workspace = true, features = [
     "Foundation_Numerics",
     "Win32_Graphics_Direct2D_Common",
     "Win32_Graphics_Dxgi_Common",
+    # RichEdit bridge in `editor.rs` (`EM_SETCHARFORMAT` /
+    # `CHARFORMAT2W`, `EM_SETPARAFORMAT` / `PARAFORMAT2`,
+    # `EM_INSERTTABLE`): same call shapes as `c-theme-textedit`.
+    "Win32_Graphics_Gdi",
+    "Win32_UI_Controls_RichEdit",
+    "Win32_UI_WindowsAndMessaging",
 ] }

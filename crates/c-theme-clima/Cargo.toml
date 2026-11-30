@@ -6,8 +6,11 @@ description = "C_Theme Clima (Weather) — Win32/Direct2D app ported to Rust"
 
 [dependencies]
 windows = { workspace = true, features = [
+    "Devices_Geolocation",
+    "Foundation",
     "Foundation_Numerics",
     "Win32_Graphics_Direct2D_Common",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Networking_WinHttp",
+    "Win32_System_WinRT",
 ] }

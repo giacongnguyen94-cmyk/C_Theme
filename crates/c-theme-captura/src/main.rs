@@ -15,11 +15,17 @@
 //! `ID2D1RenderTarget::CreateBitmap`.
 //!
 //! Gaps vs the original (kept honest, not faked):
-//! - No window capture mode (the original enumerates windows and
-//!   uses `PrintWindow`); only full screen and region selection are
-//!   implemented. No PNG encoding (the original writes PNG via WIC)
-//!   — files are saved as BMP, and nothing is put on the clipboard
-//!   (the original also copies PNG to the clipboard).
+//! - Window capture is real: the "Janela" button lists the visible
+//!   top-level windows (`EnumWindows`) and captures the chosen one
+//!   with `PrintWindow` (`PW_RENDERFULLCONTENT`, so Direct2D /
+//!   DWM-composited content is included), falling back to a screen
+//!   `BitBlt` of the window rectangle. Full-screen and region
+//!   capture are the same GDI path as before.
+//! - PNG is real: "Salvar" writes PNG via WIC
+//!   (`IWICImagingFactory` + PNG encoder, as in the original's
+//!   `EncodePng`/`SavePng`), and every capture is also copied to
+//!   the clipboard as `CF_DIB` plus the registered `"PNG"` format
+//!   (the original's `ToClipboard`).
 //! - No "Opções" destination picker; the destination folder is fixed
 //!   to the standard Screenshots folder, as the original's default.
 //! - No toast/overlay notifications to the shell window.
@@ -29,13 +35,19 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{BOOL, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SYSTEMTIME, WPARAM};
+use windows::Win32::Foundation::{BOOL, COLORREF, GENERIC_WRITE, GlobalFree, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SYSTEMTIME, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::Graphics::Imaging::*;
+use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Ole::CF_DIB;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -105,42 +117,319 @@ fn shots_dir() -> std::path::PathBuf {
     base.join("Pictures").join("Capturas de Tela")
 }
 
-fn save_bmp(shot: &Shot) -> Option<std::path::PathBuf> {
+fn wide_z(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Encode a capture as PNG with WIC (the original's `EncodePng`:
+/// `IWICImagingFactory` + PNG encoder, 32bppBGRA frame) and write
+/// it to `path`. Returns `true` on success.
+fn encode_png(shot: &Shot, path: &std::path::Path) -> bool {
+    unsafe {
+        let wic: IWICImagingFactory =
+            match CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) {
+                Ok(f) => f,
+                Err(_) => return false,
+            };
+        let wb = match wic.CreateBitmapFromMemory(
+            shot.w,
+            shot.h,
+            &GUID_WICPixelFormat32bppBGRA,
+            shot.w * 4,
+            &shot.bgra,
+        ) {
+            Ok(b) => b,
+            Err(_) => return false,
+        };
+        let stream = match wic.CreateStream() {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+        let pw = wide_z(&path.to_string_lossy());
+        if stream.InitializeFromFilename(PCWSTR(pw.as_ptr()), GENERIC_WRITE.0).is_err() {
+            return false;
+        }
+        let enc = match wic.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null()) {
+            Ok(e) => e,
+            Err(_) => return false,
+        };
+        if enc.Initialize(&stream, WICBitmapEncoderNoCache).is_err() {
+            return false;
+        }
+        let mut fe_opt: Option<IWICBitmapFrameEncode> = None;
+        if enc.CreateNewFrame(&mut fe_opt, std::ptr::null_mut()).is_err() {
+            return false;
+        }
+        let Some(fe) = fe_opt else {
+            return false;
+        };
+        if fe.Initialize(None).is_err() {
+            return false;
+        }
+        if fe.SetSize(shot.w, shot.h).is_err() {
+            return false;
+        }
+        let mut fmt = GUID_WICPixelFormat32bppBGRA;
+        if fe.SetPixelFormat(&mut fmt).is_err() {
+            return false;
+        }
+        if fe.WriteSource(&wb, std::ptr::null()).is_err() {
+            return false;
+        }
+        fe.Commit().is_ok() && enc.Commit().is_ok()
+    }
+}
+
+/// Save the capture as PNG in the Screenshots folder, with the
+/// original's file name (`Captura de Tela YYYY-MM-DD às
+/// HH.MM.SS.png`).
+fn save_png(shot: &Shot) -> Option<std::path::PathBuf> {
     let dir = shots_dir();
     let _ = std::fs::create_dir_all(&dir);
     let st: SYSTEMTIME = unsafe { GetLocalTime() };
-    let name = format!(
-        "Captura de Tela {:04}-{:02}-{:02} às {:02}.{:02}.{:02}.bmp",
-        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
-    );
-    let path = dir.join(name);
-    let w = shot.w;
-    let h = shot.h;
-    let row_bytes = (w * 4) as usize;
-    let file_size = 54u32 + (row_bytes * h as usize) as u32;
-    let mut out = Vec::with_capacity(file_size as usize);
-    out.extend_from_slice(b"BM");
-    out.extend_from_slice(&file_size.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(&54u32.to_le_bytes());
-    out.extend_from_slice(&40u32.to_le_bytes()); // BITMAPINFOHEADER size
-    out.extend_from_slice(&(w as i32).to_le_bytes());
-    out.extend_from_slice(&(h as i32).to_le_bytes()); // bottom-up
-    out.extend_from_slice(&1u16.to_le_bytes());
-    out.extend_from_slice(&32u16.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(&((row_bytes * h as usize) as u32).to_le_bytes());
-    out.extend_from_slice(&2835u32.to_le_bytes());
-    out.extend_from_slice(&2835u32.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
-    // bottom-up rows
-    for row in (0..h).rev() {
-        let off = row as usize * row_bytes;
-        out.extend_from_slice(&shot.bgra[off..off + row_bytes]);
+    let mut n = 0;
+    loop {
+        let name = if n == 0 {
+            format!(
+                "Captura de Tela {:04}-{:02}-{:02} às {:02}.{:02}.{:02}.png",
+                st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
+            )
+        } else {
+            format!(
+                "Captura de Tela {:04}-{:02}-{:02} às {:02}.{:02}.{:02} {}.png",
+                st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, n + 1
+            )
+        };
+        let path = dir.join(name);
+        if !path.exists() {
+            if encode_png(shot, &path) {
+                return Some(path);
+            }
+            return None;
+        }
+        n += 1;
     }
-    std::fs::write(&path, out).ok()?;
-    Some(path)
+}
+
+/// Copy the capture to the clipboard as `CF_DIB` plus the
+/// registered `"PNG"` format (the original's `ToClipboard`).
+fn copy_to_clipboard(shot: &Shot) -> bool {
+    // PNG bytes first (via a temp file, then read back).
+    let tmp = std::env::temp_dir().join("c-theme-captura-clipboard.png");
+    let png: Vec<u8> = if encode_png(shot, &tmp) {
+        std::fs::read(&tmp).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let _ = std::fs::remove_file(&tmp);
+    let w = shot.w as i32;
+    let h = shot.h as i32;
+    let row_bytes = (shot.w * 4) as usize;
+    unsafe {
+        let mut ok = false;
+        for _ in 0..10 {
+            if OpenClipboard(hwnd()).is_ok() {
+                ok = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        if !ok {
+            return false;
+        }
+        let _ = EmptyClipboard();
+        // CF_DIB: BITMAPINFOHEADER + bottom-up pixels.
+        let dib_size = 40usize + row_bytes * h as usize;
+        if let Ok(hdib) = GlobalAlloc(GMEM_MOVEABLE, dib_size) {
+            let p = GlobalLock(hdib);
+            if !p.is_null() {
+                let hdr = p as *mut u8;
+                std::ptr::write_bytes(hdr, 0, 40);
+                std::ptr::write_unaligned(hdr as *mut u32, 40u32);
+                std::ptr::write_unaligned(hdr.add(4) as *mut i32, w);
+                std::ptr::write_unaligned(hdr.add(8) as *mut i32, h);
+                std::ptr::write_unaligned(hdr.add(12) as *mut u16, 1);
+                std::ptr::write_unaligned(hdr.add(14) as *mut u16, 32);
+                std::ptr::write_unaligned(hdr.add(16) as *mut u32, 0); // BI_RGB
+                std::ptr::write_unaligned(hdr.add(20) as *mut u32, (row_bytes * h as usize) as u32);
+                let px = hdr.add(40);
+                for row in (0..h).rev() {
+                    let off = row as usize * row_bytes;
+                    std::ptr::copy_nonoverlapping(
+                        shot.bgra.as_ptr().add(off),
+                        px.add(((h - 1 - row) as usize) * row_bytes),
+                        row_bytes,
+                    );
+                }
+                let _ = GlobalUnlock(hdib);
+                if SetClipboardData(CF_DIB.0 as u32, HANDLE(hdib.0)).is_err() {
+                    let _ = GlobalFree(hdib);
+                }
+            } else {
+                let _ = GlobalFree(hdib);
+            }
+        }
+        // Registered "PNG" format.
+        if !png.is_empty() {
+            let fmt = RegisterClipboardFormatW(w!("PNG"));
+            if fmt != 0 {
+                if let Ok(hpng) = GlobalAlloc(GMEM_MOVEABLE, png.len()) {
+                    let p = GlobalLock(hpng);
+                    if !p.is_null() {
+                        std::ptr::copy_nonoverlapping(png.as_ptr(), p as *mut u8, png.len());
+                        let _ = GlobalUnlock(hpng);
+                        if SetClipboardData(fmt, HANDLE(hpng.0)).is_err() {
+                            let _ = GlobalFree(hpng);
+                        }
+                    } else {
+                        let _ = GlobalFree(hpng);
+                    }
+                }
+            }
+        }
+        let _ = CloseClipboard();
+        true
+    }
+}
+
+// --- window capture ------------------------------------------------------------
+
+/// Capture one top-level window with `PrintWindow`
+/// (`PW_RENDERFULLCONTENT`, so DWM-composited / Direct2D content
+/// is rendered into the bitmap); falls back to a screen `BitBlt`
+/// of the window rectangle when `PrintWindow` fails. Returns
+/// `None` for minimized windows.
+fn capture_window(target: HWND) -> Option<Shot> {
+    unsafe {
+        if IsIconic(target).as_bool() {
+            return None;
+        }
+        let mut rc = RECT::default();
+        if GetWindowRect(target, &mut rc).is_err() {
+            return None;
+        }
+        let w = rc.right - rc.left;
+        let h = rc.bottom - rc.top;
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        let screen = GetDC(HWND::default());
+        if screen.is_invalid() {
+            return None;
+        }
+        let mem = CreateCompatibleDC(screen);
+        let bmp = CreateCompatibleBitmap(screen, w, h);
+        let old = SelectObject(mem, bmp);
+        // `PrintWindow` lives in `Win32::Storage::Xps` in windows
+        // 0.58; `PW_RENDERFULLCONTENT` (= 2) renders the full
+        // composited content instead of only the client area.
+        let mut ok = PrintWindow(target, mem, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool();
+        if !ok {
+            // Fallback: copy the window's screen rectangle.
+            ok = BitBlt(mem, 0, 0, w, h, screen, rc.left, rc.top, SRCCOPY).is_ok();
+        }
+        let mut shot = None;
+        if ok {
+            let mut bi = BITMAPINFO::default();
+            bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bi.bmiHeader.biWidth = w;
+            bi.bmiHeader.biHeight = -h; // top-down
+            bi.bmiHeader.biPlanes = 1;
+            bi.bmiHeader.biBitCount = 32;
+            bi.bmiHeader.biCompression = BI_RGB.0;
+            let mut buf = vec![0u8; (w * h * 4) as usize];
+            let lines = GetDIBits(mem, bmp, 0, h as u32, Some(buf.as_mut_ptr() as *mut _), &mut bi, DIB_RGB_COLORS);
+            if lines == h {
+                shot = Some(Shot { w: w as u32, h: h as u32, bgra: buf });
+            }
+        }
+        SelectObject(mem, old);
+        let _ = DeleteObject(bmp);
+        let _ = DeleteDC(mem);
+        let _ = ReleaseDC(HWND::default(), screen);
+        shot
+    }
+}
+
+unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    unsafe {
+        let list = &mut *(lparam.0 as *mut Vec<(isize, String)>);
+        if IsWindowVisible(hwnd).as_bool() && hwnd != GHWND && hwnd != OV_HWND {
+            let mut buf = [0u16; 256];
+            let n = GetWindowTextW(hwnd, &mut buf);
+            if n > 0 {
+                let title = String::from_utf16_lossy(&buf[..n as usize]);
+                list.push((hwnd.0 as isize, title));
+            }
+        }
+        BOOL::from(true)
+    }
+}
+
+/// Visible top-level windows with a title, for the window picker.
+fn enum_windows() -> Vec<(isize, String)> {
+    let mut list: Vec<(isize, String)> = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(enum_windows_proc), LPARAM(&mut list as *mut _ as isize));
+    }
+    list
+}
+
+/// Show the window picker (popup menu with the visible windows)
+/// and capture the chosen window.
+fn pick_window_and_capture() {
+    let wins = enum_windows();
+    if wins.is_empty() {
+        if has_state() {
+            state().status = "Nenhuma janela encontrada.".to_string();
+            invalidate();
+        }
+        return;
+    }
+    unsafe {
+        let menu = CreatePopupMenu().unwrap_or_default();
+        if menu.is_invalid() {
+            return;
+        }
+        for (i, (_, title)) in wins.iter().enumerate() {
+            let label: String = title.chars().take(60).collect();
+            let wlabel = wide_z(&label);
+            let _ = AppendMenuW(menu, MF_STRING, i + 1, PCWSTR(wlabel.as_ptr()));
+        }
+        let mut pt = POINT { x: 0, y: 0 };
+        let _ = GetCursorPos(&mut pt);
+        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd(), None);
+        let _ = DestroyMenu(menu);
+        let idx = cmd.0 as usize;
+        if idx >= 1 && idx <= wins.len() {
+            let target = HWND(wins[idx - 1].0 as *mut _);
+            match capture_window(target) {
+                Some(shot) => {
+                    let title = wins[idx - 1].1.clone();
+                    let copied = copy_to_clipboard(&shot);
+                    if has_state() {
+                        let st = state();
+                        st.status = format!(
+                            "Janela \"{}\" {}x{} — copiado para a área de transferência: {}.",
+                            title,
+                            shot.w,
+                            shot.h,
+                            if copied { "sim" } else { "não" }
+                        );
+                        st.shot = Some(shot);
+                        st.shot_gen += 1;
+                        invalidate();
+                    }
+                }
+                None => {
+                    if has_state() {
+                        state().status = "Falha na captura da janela.".to_string();
+                        invalidate();
+                    }
+                }
+            }
+        }
+    }
 }
 
 // --- UI state ------------------------------------------------------------------
@@ -341,19 +630,22 @@ fn render(hwnd: HWND) {
     unsafe { rt.BeginDraw() };
     unsafe { rt.Clear(Some(&p.bg)) };
     // toolbar
-    let cap = rect(16.0, 12.0, 150.0, 48.0);
+    let cap = rect(16.0, 12.0, 130.0, 48.0);
     fill_rounded(&rt, &cap, 8.0, &p.accent);
     draw_text(&rt, st, "Capturar", &cap, 14.0, true, &rgb(255, 255, 255), DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    let sel = rect(162.0, 12.0, 296.0, 48.0);
+    let sel = rect(142.0, 12.0, 256.0, 48.0);
     fill_rounded(&rt, &sel, 8.0, &p.chip_bg);
     draw_text(&rt, st, "Seleção", &sel, 14.0, false, &p.text, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    let save = rect(308.0, 12.0, 442.0, 48.0);
+    let win = rect(268.0, 12.0, 382.0, 48.0);
+    fill_rounded(&rt, &win, 8.0, &p.chip_bg);
+    draw_text(&rt, st, "Janela", &win, 14.0, false, &p.text, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    let save = rect(394.0, 12.0, 508.0, 48.0);
     let has_shot = st.shot.is_some();
     let save_col = if has_shot { p.chip_bg } else { rgba(0, 0, 0, 0.05) };
     fill_rounded(&rt, &save, 8.0, &save_col);
     draw_text(&rt, st, "Salvar", &save, 14.0, false, if has_shot { &p.text } else { &p.sub }, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     let status = st.status.clone();
-    draw_text(&rt, st, &status, &rect(458.0, 12.0, cw - 16.0, 48.0), 12.0, false, &p.sub, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    draw_text(&rt, st, &status, &rect(524.0, 12.0, cw - 16.0, 48.0), 12.0, false, &p.sub, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     draw_line(&rt, 16.0, 60.0, cw - 16.0, 60.0, &p.line, 1.0);
     // preview
     let pv = rect(16.0, 72.0, cw - 16.0, ch - 52.0);
@@ -393,7 +685,13 @@ fn do_capture_full() {
     let st = state();
     match capture_rect(0, 0, sw, sh) {
         Some(shot) => {
-            st.status = format!("Captura {}x{} — clique em Salvar.", shot.w, shot.h);
+            let copied = copy_to_clipboard(&shot);
+            st.status = format!(
+                "Captura {}x{} — copiado para a área de transferência: {}.",
+                shot.w,
+                shot.h,
+                if copied { "sim" } else { "não" }
+            );
             st.shot = Some(shot);
             st.shot_gen += 1;
         }
@@ -405,10 +703,10 @@ fn do_capture_full() {
 fn do_save() {
     let st = state();
     if let Some(shot) = &st.shot {
-        match save_bmp(shot) {
+        match save_png(shot) {
             Some(p) => {
                 st.last_saved = p.to_string_lossy().to_string();
-                st.status = "Captura salva.".to_string();
+                st.status = "Captura salva como PNG.".to_string();
             }
             None => st.status = "Falha ao salvar.".to_string(),
         }
@@ -431,11 +729,13 @@ fn open_overlay() {
 }
 
 fn on_click(x: f32, y: f32) {
-    if in_rect(&rect(16.0, 12.0, 150.0, 48.0), x, y) {
+    if in_rect(&rect(16.0, 12.0, 130.0, 48.0), x, y) {
         do_capture_full();
-    } else if in_rect(&rect(162.0, 12.0, 296.0, 48.0), x, y) {
+    } else if in_rect(&rect(142.0, 12.0, 256.0, 48.0), x, y) {
         open_overlay();
-    } else if in_rect(&rect(308.0, 12.0, 442.0, 48.0), x, y) {
+    } else if in_rect(&rect(268.0, 12.0, 382.0, 48.0), x, y) {
+        pick_window_and_capture();
+    } else if in_rect(&rect(394.0, 12.0, 508.0, 48.0), x, y) {
         do_save();
     }
 }
@@ -551,7 +851,13 @@ extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
                         if let Some(shot) = capture_rect(x0, y0, x1 - x0, y1 - y0) {
                             if has_state() {
                                 let st = state();
-                                st.status = format!("Seleção {}x{} — clique em Salvar.", shot.w, shot.h);
+                                let copied = copy_to_clipboard(&shot);
+                                st.status = format!(
+                                    "Seleção {}x{} — copiado para a área de transferência: {}.",
+                                    shot.w,
+                                    shot.h,
+                                    if copied { "sim" } else { "não" }
+                                );
                                 st.shot = Some(shot);
                                 st.shot_gen += 1;
                                 invalidate();

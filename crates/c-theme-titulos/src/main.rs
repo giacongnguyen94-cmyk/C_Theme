@@ -16,11 +16,14 @@
 //! - `WM_NA_INTERFACE` (`WM_APP + 60`) queue for `shell::NaInterface`;
 //! - timestamped log next to the exe (`barras-titulo.log`).
 //!
-//! Not ported (honest stub, see `paint_title_bar_overlay`): the actual
-//! overlay painting / subclassing of other windows (`janelas::Start()` in
-//! `src/shell/janelas.cpp`). The ported `c-theme-janelas` crate's
-//! `macjanela::paint` is itself an `unimplemented!` stub, and it is a
-//! `cdylib`, so it cannot be linked from this binary either.
+//! Overlay painting: `paint_title_bar_overlay` delegates to the
+//! shared `c-theme-janelas-core` rlib, which renders the caption
+//! strip with Direct2D into a layered overlay window owned by the
+//! target (`macjanela::Paint` in `src/janelas/macjanela.cpp`, plain
+//! captioned-window case). The cross-process subclassing / hook
+//! injection of `janelas::Start()` (`src/shell/janelas.cpp`) is not
+//! done here — this helper only paints the overlay for the window
+//! the foreground hook reports.
 
 use std::io::Write as _;
 use std::sync::atomic::{AtomicIsize, Ordering};
@@ -98,13 +101,15 @@ pub fn na_interface(f: impl FnOnce() + Send + 'static) {
 }
 
 /// The title-bar overlay painter from `src/shell/janelas.cpp`
-/// (`janelas::Start()` / `macjanela::Paint`): subclassing another window's
-/// non-client area and painting the traffic lights with Direct2D. Not
-/// portable in this pass — the ported `c-theme-janelas` crate stubs the
-/// same function, and it is a `cdylib` that cannot be linked here.
-#[allow(dead_code)]
-fn paint_title_bar_overlay(_h: HWND) {
-    unimplemented!("Win32: janelas::Start — custom title-bar overlay painting (src/shell/janelas.cpp)");
+/// (`janelas::Start()` / `macjanela::Paint`): the caption strip with
+/// the traffic lights and the window title, rendered with Direct2D
+/// into a layered overlay window owned by the target. Implemented in
+/// the shared `c-theme-janelas-core` rlib — the `c-theme-janelas`
+/// `cdylib` cannot be linked from this binary, so the paint logic
+/// lives in the rlib both crates depend on. Never panics: every
+/// Win32 failure inside is a silent no-op.
+fn paint_title_bar_overlay(h: HWND) {
+    c_theme_janelas_core::paint_title_bar_overlay(h);
 }
 
 /// `OnForeground` — a new foreground window appeared; in the C++ this
@@ -130,7 +135,7 @@ unsafe extern "system" fn on_foreground(
     let tool = (ex & WS_EX_TOOLWINDOW.0 as i32) != 0;
     if visible && captioned && !tool {
         log("foreground: janela candidata à barra de título");
-        // The overlay itself is `paint_title_bar_overlay` (stub, see above).
+        paint_title_bar_overlay(h);
     }
 }
 

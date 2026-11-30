@@ -9,20 +9,24 @@
 // the annotations in via a WIC bitmap render target. Print goes through the
 // shell `print` verb, exactly like the C++ original.
 //
-// Honest gap: PDF files are NOT rendered. The C++ original renders PDFs on
-// a background thread through the WinRT API
+// PDF files ARE rendered, on a background thread through the WinRT API
 // `Windows.Data.Pdf.PdfDocument` (`LoadFromFileAsync` +
-// `RenderToStreamAsync`); that async WinRT pipeline is not ported in this
-// pass, so opening a `.pdf` shows a message explaining this instead of
-// silently failing. Everything else (toolbar, empty state, image path)
-// works the same.
+// `RenderToStreamAsync` into an in-memory stream, decoded with WIC to
+// 32bppPBGRA pixels), exactly like the C++ original. Page sizes arrive
+// via `WM_PV_INFO`, rendered pages via `WM_PV_PAGE`; visible pages
+// without a bitmap yet request a render at their displayed width.
 
 #![windows_subsystem = "windows"]
 #![allow(non_snake_case)]
 
+use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::{Mutex, OnceLock};
-use windows::core::{w, GUID, Interface, PCWSTR};
+use std::sync::{mpsc, Mutex, OnceLock};
+use windows::core::{w, GUID, HSTRING, Interface, PCWSTR};
+use windows::Data::Pdf::{PdfDocument, PdfPageRenderOptions};
+use windows::Storage::StorageFile;
+use windows::Storage::Streams::InMemoryRandomAccessStream;
+use windows::UI::Color;
 use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::{BOOL, GENERIC_READ, GENERIC_WRITE, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -35,7 +39,9 @@ use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+    COINIT_MULTITHREADED,
 };
+use windows::Win32::System::WinRT::CreateStreamOverRandomAccessStream;
 use windows::Win32::System::Environment::GetEnvironmentVariableW;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::*;
@@ -51,6 +57,10 @@ const GAP: f32 = 18.0;
 const MARGIN: f32 = 24.0;
 const WM_PV_ASK: u32 = WM_APP + 1;
 const WM_PV_COMMIT_TEXT: u32 = WM_APP + 9;
+/// Posted by the PDF thread with `Box<PdfInfo>` (page sizes / error).
+const WM_PV_INFO: u32 = WM_APP + 10;
+/// Posted by the PDF thread with `Box<PdfPageResult>` (rendered pixels).
+const WM_PV_PAGE: u32 = WM_APP + 11;
 
 const B_ROT: i32 = 0;
 const B_OUT: i32 = 1;
@@ -157,6 +167,9 @@ struct State {
     list: Vec<String>,
     foto_path: String,
     hwnd_raw: isize,
+    /// PDF: last requested render width (device px) per page, so `paint`
+    /// only re-requests a page when its displayed width changed.
+    pdf_req: HashMap<usize, u32>,
 }
 
 impl State {
@@ -208,6 +221,7 @@ impl State {
             list: Vec::new(),
             foto_path: String::new(),
             hwnd_raw: 0,
+            pdf_req: HashMap::new(),
         }
     }
 }
@@ -324,6 +338,166 @@ fn make_bitmap(rt: &ID2D1RenderTarget, w: u32, h: u32, px: &[u8]) -> Option<ID2D
             &props,
         )
         .ok()
+    }
+}
+
+// ---------- PDF (WinRT Windows.Data.Pdf) ----------
+//
+// Port of the C++ `PdfThread` (`src/preview/main.cpp`): a background
+// MTA thread owns the `PdfDocument`; the UI thread sends it jobs over
+// an `mpsc` channel and gets results back via `PostMessageW`
+// (`WM_PV_INFO` / `WM_PV_PAGE`, heap-boxed payloads).
+
+struct PdfInfo {
+    gen: i32,
+    sizes: Vec<(f32, f32)>,
+    error: String,
+}
+
+struct PdfPageResult {
+    gen: i32,
+    page: usize,
+    w: u32,
+    h: u32,
+    px: Vec<u8>,
+}
+
+enum PdfJob {
+    Load { gen: i32, path: String },
+    Render { gen: i32, page: usize, width: u32 },
+}
+
+static PDF_TX: OnceLock<Mutex<Option<mpsc::Sender<PdfJob>>>> = OnceLock::new();
+
+fn pdf_tx() -> &'static Mutex<Option<mpsc::Sender<PdfJob>>> {
+    PDF_TX.get_or_init(|| Mutex::new(None))
+}
+
+/// Start the PDF thread once (idempotent) and return the job sender.
+fn pdf_ensure_thread(hwnd: HWND) -> Option<mpsc::Sender<PdfJob>> {
+    let mut slot = pdf_tx().lock().unwrap();
+    if let Some(tx) = slot.as_ref() {
+        return Some(tx.clone());
+    }
+    let (tx, rx) = mpsc::channel::<PdfJob>();
+    *slot = Some(tx.clone());
+    let hwnd_raw = hwnd.0 as isize;
+    std::thread::spawn(move || pdf_thread(hwnd_raw, rx));
+    Some(tx)
+}
+
+fn pdf_send(job: PdfJob) {
+    if let Some(tx) = pdf_tx().lock().unwrap().as_ref() {
+        let _ = tx.send(job);
+    }
+}
+
+/// `DecodeStream` from the C++: WIC-decode an `IStream` (here the PNG
+/// bytes a `PdfPage` rendered into an in-memory stream) to 32bppPBGRA.
+fn decode_stream(wic: &IWICImagingFactory, st: &windows::Win32::System::Com::IStream) -> Option<(u32, u32, Vec<u8>)> {
+    unsafe {
+        let dec = wic.CreateDecoderFromStream(st, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?;
+        let fr = dec.GetFrame(0).ok()?;
+        let cv = wic.CreateFormatConverter().ok()?;
+        cv.Initialize(
+            &fr,
+            &GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapDitherTypeNone,
+            None,
+            0.0,
+            WICBitmapPaletteTypeCustom,
+        )
+        .ok()?;
+        let mut w = 0u32;
+        let mut h = 0u32;
+        fr.GetSize(&mut w, &mut h).ok()?;
+        let mut px = vec![0u8; (w as usize) * (h as usize) * 4];
+        cv.CopyPixels(std::ptr::null(), w * 4, &mut px).ok()?;
+        Some((w, h, px))
+    }
+}
+
+fn pdf_thread(hwnd_raw: isize, rx: mpsc::Receiver<PdfJob>) {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    let wic: Option<IWICImagingFactory> = unsafe {
+        CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()
+    };
+    let mut doc: Option<PdfDocument> = None;
+    let mut doc_gen: i32 = -1;
+    while let Ok(job) = rx.recv() {
+        match job {
+            PdfJob::Load { gen, path } => {
+                doc_gen = gen;
+                doc = None;
+                let mut info = PdfInfo { gen, sizes: Vec::new(), error: String::new() };
+                let loaded: Result<PdfDocument, windows::core::Error> = (|| {
+                    let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(&path))?.get()?;
+                    PdfDocument::LoadFromFileAsync(&file)?.get()
+                })();
+                match loaded {
+                    Ok(d) => {
+                        if let Ok(n) = d.PageCount() {
+                            for i in 0..n {
+                                if let Ok(page) = d.GetPage(i) {
+                                    if let Ok(s) = page.Size() {
+                                        info.sizes.push((s.Width, s.Height));
+                                    }
+                                }
+                            }
+                        }
+                        doc = Some(d);
+                    }
+                    Err(e) => {
+                        // 0x8007052B / ERROR_INVALID_PASSWORD: password-protected.
+                        info.error = if e.code().0 == 0x8007052Bu32 as i32 || e.code().0 == 0x80070056u32 as i32 {
+                            "O PDF tem senha.".to_string()
+                        } else {
+                            "Não foi possível abrir o PDF.".to_string()
+                        };
+                    }
+                }
+                let raw = Box::into_raw(Box::new(info));
+                unsafe {
+                    if PostMessageW(hwnd, WM_PV_INFO, WPARAM(0), LPARAM(raw as isize)).is_err() {
+                        let _ = Box::from_raw(raw);
+                    }
+                }
+            }
+            PdfJob::Render { gen, page, width } => {
+                let Some(d) = doc.as_ref() else { continue };
+                if gen != doc_gen {
+                    continue;
+                }
+                let Ok(n) = d.PageCount() else { continue };
+                if page >= n as usize {
+                    continue;
+                }
+                let Ok(pg) = d.GetPage(page as u32) else { continue };
+                let rendered: Option<(u32, u32, Vec<u8>)> = (|| {
+                    let ms = InMemoryRandomAccessStream::new().ok()?;
+                    let opt = PdfPageRenderOptions::new().ok()?;
+                    let _ = opt.SetDestinationWidth(width);
+                    let _ = opt.SetBackgroundColor(Color { A: 255, R: 255, G: 255, B: 255 });
+                    pg.RenderWithOptionsToStreamAsync(&ms, &opt).ok()?.get().ok()?;
+                    let _ = ms.Seek(0).ok()?;
+                    let st: windows::Win32::System::Com::IStream =
+                        unsafe { CreateStreamOverRandomAccessStream(&ms).ok()? };
+                    let wic = wic.as_ref()?;
+                    decode_stream(wic, &st)
+                })();
+                if let Some((w, h, px)) = rendered {
+                    let raw = Box::into_raw(Box::new(PdfPageResult { gen, page, w, h, px }));
+                    unsafe {
+                        if PostMessageW(hwnd, WM_PV_PAGE, WPARAM(0), LPARAM(raw as isize)).is_err() {
+                            let _ = Box::from_raw(raw);
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -479,9 +653,15 @@ fn open_path(hwnd: HWND, path: &str) {
         let _ = SetWindowTextW(hwnd, PCWSTR(title_w.as_ptr()));
     }
     if st.is_pdf {
-        // See the module header: WinRT PdfDocument rendering is not ported.
-        st.error = "Não foi possível abrir este PDF: a renderização de PDF (WinRT PdfDocument) ainda não foi portada para o Rust.".to_string();
+        // Real PDF rendering on the background thread (see the PDF
+        // section above): sizes arrive via WM_PV_INFO, pixels via
+        // WM_PV_PAGE. Until then the empty state shows "Abrindo…".
+        st.error.clear();
+        st.pdf_req.clear();
+        let gen = st.gen;
         drop(st);
+        pdf_ensure_thread(hwnd);
+        pdf_send(PdfJob::Load { gen, path: path.to_string() });
         unsafe {
             let _ = InvalidateRect(hwnd, None, false);
         }
@@ -1456,6 +1636,21 @@ fn paint(hwnd: HWND) {
             if r.bottom < tbh - 200.0 || r.top > tbh + vh + 200.0 {
                 continue;
             }
+            if st.is_pdf && st.pages[*idx].bmp.is_none() {
+                // Ask the PDF thread to render this page at its displayed
+                // width (device px); re-request only if the width changed.
+                let wpx = ((pr.right - pr.left) * scale(hwnd)).max(1.0) as u32;
+                if st.pdf_req.get(idx).copied() != Some(wpx) {
+                    st.pdf_req.insert(*idx, wpx);
+                    let gen = st.gen;
+                    let page = *idx;
+                    // `pdf_send` only takes the channel lock; the render
+                    // itself happens on the PDF thread.
+                    drop(st);
+                    pdf_send(PdfJob::Render { gen, page, width: wpx });
+                    st = state().lock().unwrap();
+                }
+            }
             let pg = &st.pages[*idx];
             if let Some(bmp) = &pg.bmp {
                 let c = pt((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
@@ -1856,6 +2051,37 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, m: u32, w: WPARAM, l: LPARAM) -> 
             LRESULT(0)
         }
         WM_SETTINGCHANGE => {
+            invalidate(hwnd);
+            LRESULT(0)
+        }
+        WM_PV_INFO => {
+            let boxed = unsafe { Box::from_raw(l.0 as *mut PdfInfo) };
+            let mut st = state().lock().unwrap();
+            if boxed.gen == st.gen && st.is_pdf {
+                if !boxed.error.is_empty() {
+                    st.error = boxed.error;
+                } else {
+                    st.pages = boxed
+                        .sizes
+                        .iter()
+                        .map(|&(w, h)| Page { w, h, bmp: None })
+                        .collect();
+                    st.pdf_req.clear();
+                }
+            }
+            drop(st);
+            invalidate(hwnd);
+            LRESULT(0)
+        }
+        WM_PV_PAGE => {
+            let boxed = unsafe { Box::from_raw(l.0 as *mut PdfPageResult) };
+            let mut st = state().lock().unwrap();
+            if boxed.gen == st.gen && st.is_pdf && boxed.page < st.pages.len() {
+                let rt = st.rt.clone();
+                let bmp = rt.and_then(|r| make_bitmap(&r, boxed.w, boxed.h, &boxed.px));
+                st.pages[boxed.page].bmp = bmp;
+            }
+            drop(st);
             invalidate(hwnd);
             LRESULT(0)
         }

@@ -8,16 +8,15 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
-use windows::Win32::Foundation::{BOOL, COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Direct3D11::{D3D11CreateDevice, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, ID3D11Device};
 use windows::Win32::Graphics::DirectComposition::{DCompositionCreateDevice, IDCompositionDevice};
 use windows::Win32::Graphics::Dwm::DwmGetColorizationColor;
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Gdi::{
-    ClientToScreen, CreatePen, CreateRoundRectRgn, CreateSolidBrush, DeleteObject, Ellipse, GetMonitorInfoW,
-    GetWindowDC, MonitorFromWindow, ReleaseDC, SelectObject, HDC, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
-    PS_SOLID,
+    ClientToScreen, CreateRoundRectRgn, GetMonitorInfoW, MonitorFromWindow, HDC, MONITORINFO,
+    MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::System::Memory::VirtualProtect;
 use windows::Win32::System::ProcessStatus::{K32EnumProcessModules, K32GetModuleBaseNameW};
@@ -27,11 +26,11 @@ use windows::core::Interface;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, GetClassNameW, GetForegroundWindow, GetPropW, GetWindowLongW, GetWindowRect, IsHungAppWindow,
+    DefWindowProcW, GetClassNameW, GetPropW, GetWindowLongW, GetWindowRect, IsHungAppWindow,
     IsWindowVisible, RegisterWindowMessageW, SetPropW, ShowWindow,
     GWL_EXSTYLE, GWL_STYLE, GW_OWNER, HTCAPTION, HTCLOSE, HTMAXBUTTON, HTMINBUTTON, MSG, SW_MAXIMIZE,
     SW_MINIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN,
-    WM_NCPAINT, WM_PAINT, WM_SHOWWINDOW, WS_CAPTION, WS_EX_TOOLWINDOW, WS_MAXIMIZE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
+    WM_NCPAINT, WM_PAINT, WM_SHOWWINDOW, WS_CAPTION, WS_EX_TOOLWINDOW, WS_MAXIMIZE, WS_MAXIMIZEBOX,
     WS_THICKFRAME,
 };
 use windows::core::PCWSTR;
@@ -517,64 +516,14 @@ pub fn dc_soltar(_h: HWND) {}
 /// `Info` rects, which are not ported (see `dc_faixa`).
 pub fn minis(_h: HWND) {}
 
-/// `LightsLayout` (`macjanela.cpp:406-413`) for a plain captioned
-/// window: `(lx0, pitch, radius)` in DIP. The `WinAppInset` of 4 DIP
-/// applies (not custom/tool/own/unified/leopard).
-fn lights_layout() -> (f32, f32, f32) {
-    let lx0 = if tema_tahoe() { 16.0 } else { 19.0 } + 4.0;
-    (lx0, 23.0, 7.0)
-}
-
-fn caption_h_px(h: HWND) -> i32 {
-    let mut wr = RECT::default();
-    let mut pt = POINT { x: 0, y: 0 };
-    unsafe {
-        if GetWindowRect(h, &mut wr).is_err() {
-            return 28;
-        }
-        let _ = ClientToScreen(h, &mut pt);
-    }
-    (pt.y - wr.top).max(18)
-}
-
 /// Draw the three traffic lights into `dc` (GDI), at the
 /// `LightsLayout` positions (`macjanela.cpp:Paint`, lights loop).
-/// Colours: close `(1.0, 0.373, 0.341)`, min `(0.996, 0.737,
-/// 0.18)`, max `(0.157, 0.784, 0.251)`; inactive windows get a
-/// translucent grey (GDI has no alpha, so a flat grey
-/// approximation). The `semaforo::Gloss` highlight is skipped —
+/// Implemented in `c-theme-janelas-core` (shared with
+/// `c-theme-titulos`); see there for the colours and the inactive
+/// approximation. The `semaforo::Gloss` highlight is skipped —
 /// the gel bitmap renderer is not ported.
 fn draw_lights_gdi(dc: HDC, h: HWND) {
-    let sc = unsafe { GetDpiForWindow(h) as f32 / 96.0 };
-    let cap = caption_h_px(h) as f32;
-    let (lx0, pitch, lr) = lights_layout();
-    let style = unsafe { GetWindowLongW(h, GWL_STYLE) };
-    let can = [
-        true,
-        (style & WS_MINIMIZEBOX.0 as i32) != 0,
-        (style & WS_MAXIMIZEBOX.0 as i32) != 0,
-    ];
-    let active = unsafe { GetForegroundWindow() == h };
-    let lit_colors: [u32; 3] = [0x0057_5FFF, 0x002E_BCFE, 0x0040_C828];
-    let unlit: u32 = if dark() { 0x004F_4F4F } else { 0x00C9_C9C9 };
-    let ring: u32 = if dark() { 0x002E_2E2E } else { 0x00D8_D8D8 };
-    let cy = (cap / 2.0).round() as i32;
-    for k in 0..3 {
-        let cx = ((lx0 + k as f32 * pitch) * sc).round() as i32;
-        let r = (lr * sc).round().max(1.0) as i32;
-        let fill = if active && can[k] { lit_colors[k] } else { unlit };
-        unsafe {
-            let br = CreateSolidBrush(COLORREF(fill));
-            let pen = CreatePen(PS_SOLID, 1, COLORREF(ring));
-            let old_br = SelectObject(dc, HGDIOBJ(br.0));
-            let old_pen = SelectObject(dc, HGDIOBJ(pen.0));
-            let _ = Ellipse(dc, cx - r, cy - r, cx + r, cy + r);
-            let _ = SelectObject(dc, old_br);
-            let _ = SelectObject(dc, old_pen);
-            let _ = DeleteObject(HGDIOBJ(br.0));
-            let _ = DeleteObject(HGDIOBJ(pen.0));
-        }
-    }
+    c_theme_janelas_core::draw_lights_gdi(dc, h);
 }
 
 /// `macjanela::RoundRgn(w, h, radius)` — a rounded-rect region
@@ -592,16 +541,11 @@ pub fn round_rgn(w: i32, h: i32, radius: f32) -> windows::Win32::Graphics::Gdi::
 /// custom colours, chunk/seta images). What is real here is the
 /// part the subclassed window itself shows: the three traffic
 /// lights, drawn with GDI into the window DC at the
-/// `LightsLayout` positions (see `draw_lights_gdi`).
+/// `LightsLayout` positions. Implemented in
+/// `c-theme-janelas-core`; the full Direct2D overlay for a window
+/// is `c_theme_janelas_core::paint_title_bar_overlay`.
 pub fn paint(h: HWND) {
-    let dc = unsafe { GetWindowDC(h) };
-    if dc.is_invalid() {
-        return;
-    }
-    draw_lights_gdi(dc, h);
-    unsafe {
-        let _ = ReleaseDC(h, dc);
-    }
+    c_theme_janelas_core::paint(h);
 }
 
 /// `macjanela::UpdateCorners(h)` — position the corner overlay

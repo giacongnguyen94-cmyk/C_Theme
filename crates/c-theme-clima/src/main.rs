@@ -16,10 +16,14 @@
 //! from `src/comum/cidade_padrao.h` when no timezone matches.
 //!
 //! Gaps vs the original (kept honest, not faked):
-//! - No weather icons (the original draws condition glyphs from its
-//!   icon set); conditions are shown as text + a coloured sky.
-//! - No "Meu Local" geolocation: the first place is a saved city,
-//!   not a live GPS lookup.
+//! - Weather icons are drawn for real with Direct2D vector shapes
+//!   (sun / moon / cloud / rain / snow / fog / storm, day and
+//!   night variants) next to the temperature, in the hourly strip
+//!   and in the 10-day forecast.
+//! - "Meu Local" is a real location: at startup a background thread
+//!   tries the WinRT `Geolocator` (`RequestAccessAsync` +
+//!   `GetGeopositionAsync`) and falls back to IP geolocation
+//!   (`ip-api.com`); London stays the default if both fail.
 //! - No sunrise/sunset display (the fields are fetched but not drawn).
 
 use std::cell::UnsafeCell;
@@ -27,6 +31,8 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use windows::core::{w, PCWSTR};
+use windows::Devices::Geolocation::{GeolocationAccessStatus, Geolocator};
+use windows::Foundation::{AsyncStatus, IAsyncInfo};
 use windows::Win32::Foundation::{BOOL, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
@@ -35,6 +41,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
 use windows::Win32::Networking::WinHttp::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const CLASS_NAME: PCWSTR = w!("CThemeClima");
@@ -45,6 +52,7 @@ const HEIGHT: i32 = 640;
 const SIDE: f32 = 240.0;
 const WM_DATA: u32 = WM_APP + 1;
 const WM_SEARCH: u32 = WM_APP + 2;
+const WM_GEO: u32 = WM_APP + 3;
 
 // --- weather model -----------------------------------------------------------
 #[derive(Clone, Default)]
@@ -52,6 +60,7 @@ struct Hour {
     time: i64,
     temp: f64,
     code: i32,
+    is_day: bool,
 }
 #[derive(Clone, Default)]
 struct DayF {
@@ -157,8 +166,14 @@ fn parse_forecast(body: &str) -> Wx {
     let times = num_array(body, hr, "time");
     let temps = num_array(body, hr, "temperature_2m");
     let codes = num_array(body, hr, "weather_code");
+    let days = num_array(body, hr, "is_day");
     for i in 0..times.len().min(temps.len()).min(codes.len()) {
-        w.hours.push(Hour { time: times[i] as i64, temp: temps[i], code: codes[i] as i32 });
+        w.hours.push(Hour {
+            time: times[i] as i64,
+            temp: temps[i],
+            code: codes[i] as i32,
+            is_day: days.get(i).copied().unwrap_or(1.0) > 0.5,
+        });
     }
     let Some(dy) = body.find("\"daily\":{").map(|i| i + 9) else {
         return w;
@@ -183,7 +198,7 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn http_get(host: &str, path: &str) -> String {
+fn http_get(host: &str, path: &str, secure: bool) -> String {
     unsafe {
         let ses = WinHttpOpen(
             w!("C_Theme-Clima/1.0"),
@@ -196,7 +211,7 @@ fn http_get(host: &str, path: &str) -> String {
             return String::new();
         }
         let host_w = wide(host);
-        let con = WinHttpConnect(ses, PCWSTR(host_w.as_ptr()), 443, 0);
+        let con = WinHttpConnect(ses, PCWSTR(host_w.as_ptr()), if secure { 443 } else { 80 }, 0);
         if con.is_null() {
             let _ = WinHttpCloseHandle(ses);
             return String::new();
@@ -209,7 +224,7 @@ fn http_get(host: &str, path: &str) -> String {
             PCWSTR::null(),
             PCWSTR::null(),
             std::ptr::null(),
-            WINHTTP_FLAG_SECURE,
+            if secure { WINHTTP_FLAG_SECURE } else { WINHTTP_OPEN_REQUEST_FLAGS(0) },
         );
         if req.is_null() {
             let _ = WinHttpCloseHandle(con);
@@ -244,7 +259,7 @@ fn fetch_forecast(hwnd: HWND, idx: usize, lat: String, lon: String) {
             "/v1/forecast?latitude={}&longitude={}&current=temperature_2m,relative_humidity_2m,apparent_temperature,is_day,weather_code,wind_speed_10m&hourly=temperature_2m,weather_code,is_day&daily=weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset&timezone=auto&forecast_days=10&timeformat=unixtime",
             lat, lon
         );
-        let body = http_get("api.open-meteo.com", &path);
+        let body = http_get("api.open-meteo.com", &path, true);
         let wx = parse_forecast(&body);
         let raw = Box::into_raw(Box::new(wx));
         unsafe {
@@ -268,7 +283,7 @@ fn search_place(hwnd: HWND, q: String) {
             })
             .collect();
         let path = format!("/v1/search?count=1&language=pt&name={}", enc);
-        let body = http_get("geocoding-api.open-meteo.com", &path);
+        let body = http_get("geocoding-api.open-meteo.com", &path, true);
         let mut place = Place { name: String::new(), lat: String::new(), lon: String::new(), wx: Wx::default(), loading: false };
         if body.contains("\"results\"") {
             if let (Some(la), Some(lo)) = (num_after(&body, 0, "latitude"), num_after(&body, 0, "longitude")) {
@@ -280,6 +295,77 @@ fn search_place(hwnd: HWND, q: String) {
         let raw = Box::into_raw(Box::new(place));
         unsafe {
             let _ = PostMessageW(hwnd, WM_SEARCH, WPARAM(0), LPARAM(raw as isize));
+        }
+    });
+}
+
+/// Locate "Meu Local" once at startup: first try the WinRT
+/// `Geolocator` (the system permission prompt is shown by
+/// `RequestAccessAsync`), falling back to IP geolocation
+/// (`ip-api.com`, plain HTTP — the free endpoint has no HTTPS).
+/// The result is posted to the UI thread as `WM_GEO` with a boxed
+/// `(lat, lon, city)`; nothing is posted when both fail.
+fn locate(hwnd: HWND) {
+    let hwnd_addr = hwnd.0 as usize;
+    std::thread::spawn(move || {
+        let hwnd = HWND(hwnd_addr as *mut _);
+        let mut found: Option<(f64, f64, String)> = None;
+        unsafe {
+            if RoInitialize(RO_INIT_MULTITHREADED).is_ok() {
+                if let Ok(op) = Geolocator::RequestAccessAsync() {
+                    // Poll the async operation (up to ~10 s).
+                    let mut access = GeolocationAccessStatus::Unspecified;
+                    for _ in 0..100 {
+                        match op.Status() {
+                            Ok(s) if s.0 == AsyncStatus::Completed.0 => {
+                                if let Ok(a) = op.GetResults() {
+                                    access = a;
+                                }
+                                break;
+                            }
+                            Ok(s) if s.0 == AsyncStatus::Error.0 || s.0 == AsyncStatus::Canceled.0 => break,
+                            _ => std::thread::sleep(std::time::Duration::from_millis(100)),
+                        }
+                    }
+                    if access.0 == GeolocationAccessStatus::Allowed.0 {
+                        if let Ok(loc) = Geolocator::new() {
+                            if let Ok(op) = loc.GetGeopositionAsync() {
+                                for _ in 0..100 {
+                                    match op.Status() {
+                                        Ok(s) if s.0 == AsyncStatus::Completed.0 => break,
+                                        Ok(s) if s.0 == AsyncStatus::Error.0 || s.0 == AsyncStatus::Canceled.0 => break,
+                                        _ => std::thread::sleep(std::time::Duration::from_millis(100)),
+                                    }
+                                }
+                                if let Ok(pos) = op.GetResults() {
+                                    if let Ok(coord) = pos.Coordinate() {
+                                        if let Ok(point) = coord.Point() {
+                                            if let Ok(p) = point.Position() {
+                                                found = Some((p.Latitude, p.Longitude, String::new()));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                RoUninitialize();
+            }
+        }
+        if found.is_none() {
+            let body = http_get("ip-api.com", "/json/?fields=status,lat,lon,city", false);
+            if body.contains("\"status\":\"success\"") {
+                if let (Some(la), Some(lo)) = (num_after(&body, 0, "lat"), num_after(&body, 0, "lon")) {
+                    found = Some((la, lo, str_after(&body, 0, "city").unwrap_or_default()));
+                }
+            }
+        }
+        if let Some((la, lo, city)) = found {
+            let raw = Box::into_raw(Box::new((la, lo, city)));
+            unsafe {
+                let _ = PostMessageW(hwnd, WM_GEO, WPARAM(0), LPARAM(raw as isize));
+            }
         }
     });
 }
@@ -435,6 +521,115 @@ fn draw_line(rt: &ID2D1HwndRenderTarget, x0: f32, y0: f32, x1: f32, y1: f32, col
         rt.DrawLine(D2D_POINT_2F { x: x0, y: y0 }, D2D_POINT_2F { x: x1, y: y1 }, &br, w, None);
     }
 }
+fn fill_ellipse(rt: &ID2D1HwndRenderTarget, cx: f32, cy: f32, rx: f32, ry: f32, color: &D2D1_COLOR_F) {
+    let Some(br) = brush(rt, color) else { return };
+    let e = D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: rx, radiusY: ry };
+    unsafe { rt.FillEllipse(&e, &br) };
+}
+fn fill_poly(rt: &ID2D1HwndRenderTarget, st: &mut UiState, pts: &[D2D_POINT_2F], color: &D2D1_COLOR_F) {
+    let Some(br) = brush(rt, color) else { return };
+    let Ok(geo) = (unsafe { st.factory.CreatePathGeometry() }) else { return };
+    let Ok(sink) = (unsafe { geo.Open() }) else { return };
+    if let Some((first, rest)) = pts.split_first() {
+        unsafe {
+            sink.BeginFigure(*first, D2D1_FIGURE_BEGIN_FILLED);
+            for p in rest {
+                sink.AddLine(*p);
+            }
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        }
+    }
+    let _ = unsafe { sink.Close() };
+    unsafe { rt.FillGeometry(&geo, &br, None) };
+}
+
+fn draw_cloud(rt: &ID2D1HwndRenderTarget, cx: f32, cy: f32, s: f32, color: &D2D1_COLOR_F) {
+    // Three overlapping ellipses + a base rect merge into a cloud.
+    fill_ellipse(rt, cx - 0.20 * s, cy - 0.02 * s, 0.24 * s, 0.20 * s, color);
+    fill_ellipse(rt, cx + 0.06 * s, cy - 0.14 * s, 0.26 * s, 0.24 * s, color);
+    fill_ellipse(rt, cx + 0.28 * s, cy + 0.02 * s, 0.20 * s, 0.16 * s, color);
+    fill_rect(rt, &rect(cx - 0.42 * s, cy - 0.02 * s, cx + 0.46 * s, cy + 0.20 * s), color);
+}
+fn draw_sun(rt: &ID2D1HwndRenderTarget, cx: f32, cy: f32, s: f32, color: &D2D1_COLOR_F) {
+    fill_ellipse(rt, cx, cy, 0.26 * s, 0.26 * s, color);
+    for i in 0..8 {
+        let a = i as f32 * std::f32::consts::PI / 4.0;
+        let (dx, dy) = (a.cos(), a.sin());
+        draw_line(rt, cx + dx * 0.36 * s, cy + dy * 0.36 * s, cx + dx * 0.50 * s, cy + dy * 0.50 * s, color, (s * 0.07).max(1.5));
+    }
+}
+fn draw_moon(rt: &ID2D1HwndRenderTarget, cx: f32, cy: f32, s: f32, color: &D2D1_COLOR_F, bg: &D2D1_COLOR_F) {
+    // Crescent: a filled disc with a background-coloured disc cut out.
+    fill_ellipse(rt, cx, cy, 0.28 * s, 0.28 * s, color);
+    fill_ellipse(rt, cx + 0.14 * s, cy - 0.10 * s, 0.26 * s, 0.26 * s, bg);
+}
+
+/// Vector weather icon for a WMO weather code, drawn with Direct2D
+/// shapes. `s` is the icon's bounding-box size; `bg` is the colour
+/// behind the icon (only used to cut the moon crescent).
+fn draw_wx_icon(
+    rt: &ID2D1HwndRenderTarget,
+    st: &mut UiState,
+    code: i32,
+    is_day: bool,
+    cx: f32,
+    cy: f32,
+    s: f32,
+    color: &D2D1_COLOR_F,
+    bg: &D2D1_COLOR_F,
+) {
+    let rain = (51..=67).contains(&code) || (80..=82).contains(&code);
+    let snow = (71..=77).contains(&code) || code == 85 || code == 86;
+    let fog = code == 45 || code == 48;
+    let storm = code >= 95;
+    match code {
+        0 => {
+            if is_day {
+                draw_sun(rt, cx, cy, s, color);
+            } else {
+                draw_moon(rt, cx, cy, s, color, bg);
+            }
+        }
+        1 => {
+            // Partly cloudy: small sun/moon top-right + cloud.
+            if is_day {
+                draw_sun(rt, cx + 0.28 * s, cy - 0.26 * s, s * 0.55, color);
+            } else {
+                draw_moon(rt, cx + 0.28 * s, cy - 0.26 * s, s * 0.55, color, bg);
+            }
+            draw_cloud(rt, cx - 0.06 * s, cy + 0.10 * s, s * 0.8, color);
+        }
+        _ => {
+            draw_cloud(rt, cx, cy - 0.08 * s, s, color);
+            if rain {
+                for i in 0..3 {
+                    let dx = (i as f32 - 1.0) * 0.24 * s;
+                    draw_line(rt, cx + dx, cy + 0.24 * s, cx + dx - 0.06 * s, cy + 0.42 * s, color, (s * 0.07).max(1.5));
+                }
+            } else if snow {
+                for i in 0..3 {
+                    let dx = (i as f32 - 1.0) * 0.26 * s;
+                    fill_ellipse(rt, cx + dx, cy + 0.32 * s, 0.05 * s, 0.05 * s, color);
+                }
+            } else if fog {
+                for i in 0..3 {
+                    let yy = cy + (0.22 + i as f32 * 0.10) * s;
+                    draw_line(rt, cx - 0.34 * s, yy, cx + 0.34 * s, yy, color, (s * 0.05).max(1.0));
+                }
+            } else if storm {
+                let pts = [
+                    D2D_POINT_2F { x: cx + 0.08 * s, y: cy + 0.16 * s },
+                    D2D_POINT_2F { x: cx - 0.10 * s, y: cy + 0.46 * s },
+                    D2D_POINT_2F { x: cx + 0.04 * s, y: cy + 0.46 * s },
+                    D2D_POINT_2F { x: cx - 0.06 * s, y: cy + 0.72 * s },
+                    D2D_POINT_2F { x: cx + 0.16 * s, y: cy + 0.40 * s },
+                    D2D_POINT_2F { x: cx + 0.02 * s, y: cy + 0.40 * s },
+                ];
+                fill_poly(rt, st, &pts, color);
+            }
+        }
+    }
+}
 fn client_size(hwnd: HWND) -> (f32, f32) {
     let mut rc = RECT::default();
     unsafe {
@@ -516,7 +711,7 @@ fn render(hwnd: HWND) {
             fill_rounded(&rt, &r, 8.0, &sel_bg);
         }
         let name = if i == 0 { "Meu Local".to_string() } else { p.name.clone() };
-        draw_text(&rt, st, &name, &rect(20.0, y + 4.0, SIDE - 52.0, y + 26.0), 14.0, st.sel == i, &text, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        draw_text(&rt, st, &name, &rect(20.0, y + 4.0, SIDE - 88.0, y + 26.0), 14.0, st.sel == i, &text, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         let temp = if p.wx.ok {
             format!("{}°", p.wx.temp.round() as i32)
         } else if p.loading {
@@ -525,6 +720,9 @@ fn render(hwnd: HWND) {
             "—".to_string()
         };
         draw_text(&rt, st, &temp, &rect(SIDE - 56.0, y + 4.0, SIDE - 16.0, y + 26.0), 14.0, false, &text, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        if p.wx.ok {
+            draw_wx_icon(&rt, st, p.wx.code, p.wx.is_day, SIDE - 72.0, y + 23.0, 20.0, &text, &side_bg);
+        }
         if !p.wx.ok && !p.loading {
             draw_text(&rt, st, "sem dados", &rect(20.0, y + 24.0, SIDE - 16.0, y + 42.0), 11.0, false, &sub_dark, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         } else {
@@ -545,6 +743,7 @@ fn render(hwnd: HWND) {
         return;
     }
     let w = &place.wx;
+    draw_wx_icon(&rt, st, w.code, w.is_day, cw - 110.0, 92.0, 110.0, &white, &sky_a);
     draw_text(&rt, st, &format!("{}°", w.temp.round() as i32), &rect(x0, 30.0, cw - 28.0, 130.0), 72.0, true, &white, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
     draw_text(&rt, st, cond_text(w.code), &rect(x0, 128.0, cw - 28.0, 158.0), 18.0, false, &white, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     draw_text(&rt, st, &place.name, &rect(x0, 158.0, cw - 28.0, 188.0), 20.0, true, &white, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -577,13 +776,14 @@ fn render(hwnd: HWND) {
             let hx = x0 + i as f32 * colw;
             let hh = ((h.time / 3600) % 24 + 24) % 24;
             let label = if i == 0 { "Agora".to_string() } else { format!("{:02}h", hh) };
-            draw_text(&rt, st, &label, &rect(hx, hy + 44.0, hx + colw, hy + 62.0), 11.0, false, &white, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            draw_text(&rt, st, &format!("{}°", h.temp.round() as i32), &rect(hx, hy + 62.0, hx + colw, hy + 86.0), 14.0, true, &white, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            draw_text(&rt, st, cond_text(h.code), &rect(hx, hy + 86.0, hx + colw, hy + 104.0), 10.0, false, &dim, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+            draw_wx_icon(&rt, st, h.code, h.is_day, hx + colw / 2.0, hy + 54.0, 18.0, &white, &sky_b);
+            draw_text(&rt, st, &label, &rect(hx, hy + 66.0, hx + colw, hy + 82.0), 11.0, false, &white, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            draw_text(&rt, st, &format!("{}°", h.temp.round() as i32), &rect(hx, hy + 82.0, hx + colw, hy + 102.0), 14.0, true, &white, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            draw_text(&rt, st, cond_text(h.code), &rect(hx, hy + 102.0, hx + colw, hy + 118.0), 10.0, false, &dim, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
         }
     }
     // 10-day forecast
-    let fy = hy + 118.0;
+    let fy = hy + 132.0;
     draw_text(&rt, st, "Previsão para 10 dias", &rect(x0, fy, cw - 28.0, fy + 22.0), 14.0, true, &white, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     let mut dy = fy + 26.0;
     let days = ["dom", "seg", "ter", "qua", "qui", "sex", "sáb"];
@@ -593,10 +793,11 @@ fn render(hwnd: HWND) {
         }
         let wd = (((d.time / 86400) + 4) % 7 + 7) % 7;
         draw_text(&rt, st, days[wd as usize], &rect(x0, dy, x0 + 60.0, dy + 20.0), 12.0, false, &white, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        draw_text(&rt, st, cond_text(d.code), &rect(x0 + 70.0, dy, x0 + 260.0, dy + 20.0), 12.0, false, &dim, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        draw_text(&rt, st, &format!("{}°", d.lo.round() as i32), &rect(x0 + 270.0, dy, x0 + 320.0, dy + 20.0), 12.0, false, &dim, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        draw_wx_icon(&rt, st, d.code, w.is_day, x0 + 84.0, dy + 10.0, 16.0, &white, &sky_b);
+        draw_text(&rt, st, cond_text(d.code), &rect(x0 + 108.0, dy, x0 + 300.0, dy + 20.0), 12.0, false, &dim, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        draw_text(&rt, st, &format!("{}°", d.lo.round() as i32), &rect(x0 + 310.0, dy, x0 + 360.0, dy + 20.0), 12.0, false, &dim, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         // range bar
-        let bar_x = x0 + 330.0;
+        let bar_x = x0 + 370.0;
         let bar_w = (cw - 28.0 - bar_x - 60.0).max(40.0);
         let lo_f = (((d.lo + 10.0) / 50.0).clamp(0.0, 1.0)) as f32;
         let hi_f = (((d.hi + 10.0) / 50.0).clamp(0.0, 1.0)) as f32;
@@ -712,6 +913,10 @@ fn main() -> windows::core::Result<()> {
             let (lat, lon) = (st.places[0].lat.clone(), st.places[0].lon.clone());
             fetch_forecast(hwnd0, 0, lat, lon);
         }
+        // "Meu Local": try the real GPS first (WinRT Geolocator),
+        // with an IP-geolocation fallback; London stays the default
+        // if both fail.
+        locate(hwnd0);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);
@@ -724,6 +929,28 @@ fn main() -> windows::core::Result<()> {
 extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
         match msg {
+            WM_GEO => {
+                if has_state() {
+                    let raw = lparam.0 as *mut (f64, f64, String);
+                    if !raw.is_null() {
+                        let (la, lo, city) = *Box::from_raw(raw);
+                        let st = state();
+                        if !st.places.is_empty() {
+                            st.places[0].lat = format!("{:.4}", la);
+                            st.places[0].lon = format!("{:.4}", lo);
+                            if !city.is_empty() {
+                                st.places[0].name = city;
+                            }
+                            st.places[0].wx = Wx::default();
+                            st.places[0].loading = true;
+                            let (lat, lon) = (st.places[0].lat.clone(), st.places[0].lon.clone());
+                            fetch_forecast(hwnd, 0, lat, lon);
+                        }
+                        invalidate();
+                    }
+                }
+                LRESULT(0)
+            }
             WM_DATA => {
                 if has_state() {
                     let idx = wparam.0;
